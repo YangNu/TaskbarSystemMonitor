@@ -1,47 +1,61 @@
 """
 센서 수집 모듈 (HardwareMonitor 기반) — 경량화 버전.
 
-사용자가 확정한 6개 지표를 읽어 dict로 반환한다:
-  cpu_usage  : Cpu / Load / "CPU Total"
-  cpu_temp   : Cpu / Temperature / "Core Average"
-  gpu_usage  : GpuNvidia / Load / "GPU Core"   (없으면 GpuIntel / Load / "D3D 3D")
-  gpu_temp   : GpuNvidia / Temperature / "GPU Hot Spot"  (내장 폴백 시 None → '--')
-  ram_usage  : Memory(hw.Name=="Total Memory") / Load / "Memory"
-  ssd_temp   : Storage / Temperature / "Temperature"
-  gpu_source : "NVIDIA" | "Intel" | None
+6개 지표를 읽어 dict로 반환한다:
+  cpu_usage, cpu_temp, gpu_usage, gpu_temp, ram_usage, ssd_temp, gpu_source
+
+부품(cpu/gpu/ram/ssd)별로 스캔된 '모든' 장치를 열거하고, 카테고리마다
+표시할 장치를 1개 선택한다(기본=첫 장치, GPU 는 외장 우선, 최소 1개 선택됨).
+선택값은 taskbar_monitor 가 config.json 으로 저장/복원한다.
 
 경량화 포인트:
-  - 필요한 하드웨어(CPU/선택된 GPU/Total Memory/SSD)만 Update() 한다.
-  - 센서 객체를 최초 1회만 찾아 참조를 캐싱 → 매번 센서 목록을 다시 훑지 않음.
-  - 서브하드웨어(DIMM 등)는 쓰지 않으므로 Update() 생략.
+  - 선택된 장치만 Update() 한다.
+  - 센서 객체 참조를 캐싱 → 매 tick 센서 목록을 다시 훑지 않음.
   - 천천히 변하는 SSD 온도는 STORAGE_INTERVAL(기본 15초)마다만 갱신.
 
-핫플러그(GPU 연결 해제/재연결) 대응:
-  - read() 중 선택된 GPU의 Update()가 실패하면(외장 GPU 연결 해제 등)
-    rescan()으로 하드웨어를 다시 열어 자동으로 내장 GPU로 전환한다.
-  - 반대로 내장만 잡힌 상태에서 외장을 새로 연결한 경우는 자동 감지가
-    어렵기 때문에, rescan()을 수동(트레이 '기기 정보 새로고침')으로 호출해
-    외장 GPU를 다시 잡을 수 있다.
+핫플러그: read() 중 선택된 GPU 의 Update() 가 실패하면(외장 GPU 연결 해제 등)
+  rescan() 으로 하드웨어를 다시 열어 비정상 종료를 막는다. 시작 시 없던
+  외장 GPU 를 새로 잡으려면 프로세스 재시작이 필요하다(NVAPI 프로세스 캐싱).
 
 관리자 권한이 있어야 CPU/SSD 온도가 읽힌다.
 """
 
+import logging
 import time
 
+CATEGORIES = ("cpu", "gpu", "ram", "ssd")
 KEYS = ("cpu_usage", "cpu_temp", "gpu_usage", "gpu_temp", "ram_usage", "ssd_temp")
+
+# 루트 로거(taskbar_monitor 에서 파일 핸들러 구성)로 전파 → taskbar_monitor.log
+log = logging.getLogger("sensors")
+
+# GPU 기본 선택 우선순위(작을수록 우선): 외장(NVIDIA/AMD) > 내장(Intel)
+_GPU_PRIORITY = {"nvidia": 0, "amd": 1, "intel": 2}
+
+
+class _Dev:
+    """스캔된 장치 1개. vendor: cpu/ram/ssd 는 카테고리명, gpu 는 nvidia/amd/intel."""
+    __slots__ = ("ident", "name", "hw", "vendor")
+
+    def __init__(self, ident, name, hw, vendor):
+        self.ident = ident
+        self.name = name
+        self.hw = hw
+        self.vendor = vendor
 
 
 class SensorReader:
     STORAGE_INTERVAL = 15.0   # SSD 온도 갱신 최소 간격(초)
 
-    def __init__(self):
+    def __init__(self, selection=None):
         from HardwareMonitor.Hardware import Computer
 
-        self._Computer = Computer   # rescan() 에서 재사용
+        self._Computer = Computer          # rescan() 에서 재사용
         self.computer = None
+        self._sel = dict(selection or {})  # {category: ident} 저장된 선택
         self._open_and_setup()
 
-    # ---- 하드웨어 열기 + 사용할 센서 참조 캐싱 ----
+    # ---- 하드웨어 열기 + 장치 열거 + 선택 + 센서 캐싱 ----
     def _open_and_setup(self):
         from HardwareMonitor.Hardware import HardwareType
 
@@ -53,71 +67,120 @@ class SensorReader:
         self.computer.IsStorageEnabled = True
         self.computer.Open()
 
-        # --- 사용할 하드웨어만 골라 참조 보관 ---
-        self._cpu_hw = None
-        self._gpu_hw = None
-        self._mem_hw = None
-        self._ssd_hw = None
-        self._gpu_source = None
-        nvidia = intel = None
-
+        # 카테고리별로 모든 장치를 열거
+        self._devices = {c: [] for c in CATEGORIES}
         for hw in self.computer.Hardware:
             ht = hw.HardwareType
             hts = str(ht)
-            if ht == HT.Cpu and self._cpu_hw is None:
-                self._cpu_hw = hw
-            elif "GpuNvidia" in hts and nvidia is None:
-                nvidia = hw
-            elif "GpuIntel" in hts and intel is None:
-                intel = hw
-            elif ht == HT.Memory and hw.Name == "Total Memory":
-                self._mem_hw = hw
-            elif ht == HT.Storage and self._ssd_hw is None:
-                self._ssd_hw = hw
+            ident = str(hw.Identifier)
+            name = str(hw.Name)
+            if ht == HT.Cpu:
+                self._devices["cpu"].append(_Dev(ident, name, hw, "cpu"))
+            elif "GpuNvidia" in hts:
+                self._devices["gpu"].append(_Dev(ident, name, hw, "nvidia"))
+            elif "GpuAmd" in hts or "GpuAti" in hts:
+                self._devices["gpu"].append(_Dev(ident, name, hw, "amd"))
+            elif "GpuIntel" in hts:
+                self._devices["gpu"].append(_Dev(ident, name, hw, "intel"))
+            elif ht == HT.Memory and name == "Total Memory":
+                self._devices["ram"].append(_Dev(ident, name, hw, "ram"))
+            elif ht == HT.Storage:
+                self._devices["ssd"].append(_Dev(ident, name, hw, "ssd"))
 
-        # GPU: 외장(NVIDIA) 우선, 없으면 내장(Intel)
-        if nvidia is not None:
-            self._gpu_hw, self._gpu_source = nvidia, "NVIDIA"
-        elif intel is not None:
-            self._gpu_hw, self._gpu_source = intel, "Intel"
+        # GPU 기본 선택은 외장(NVIDIA→AMD)을 우선
+        self._devices["gpu"].sort(key=lambda d: _GPU_PRIORITY.get(d.vendor, 9))
 
-        # 첫 Update 후 센서 객체 캐싱 (값은 이후 Update마다 자동 갱신됨)
-        for hw in self._active_hw():
-            hw.Update()
+        # 카테고리별 선택 장치 결정: 저장된 선택 우선, 없으면 첫 장치(최소 1개 선택)
+        self._chosen = {}
+        for c in CATEGORIES:
+            devs = self._devices[c]
+            d = None
+            sel = self._sel.get(c)
+            if sel:
+                d = next((x for x in devs if x.ident == sel), None)
+            if d is None and devs:
+                d = devs[0]
+            self._chosen[c] = d
+            self._sel[c] = d.ident if d else None
+
+        log.info("장치 스캔: %s", ", ".join(
+            "%s=%d" % (c, len(self._devices[c])) for c in CATEGORIES))
+
+        for c in CATEGORIES:
+            d = self._chosen[c]
+            if d is not None:
+                try:
+                    d.hw.Update()
+                except Exception:
+                    pass
+
+        self._resolve_all()
+        self._last_storage = time.monotonic()
+
+    def _resolve_all(self):
+        """선택된 장치에 맞춰 6개 센서 참조를 다시 캐싱한다."""
+        cpu = self._chosen["cpu"]
+        gpu = self._chosen["gpu"]
+        ram = self._chosen["ram"]
+        ssd = self._chosen["ssd"]
+        self._cpu_hw = cpu.hw if cpu else None
+        self._gpu_hw = gpu.hw if gpu else None
+        self._mem_hw = ram.hw if ram else None
+        self._ssd_hw = ssd.hw if ssd else None
 
         self._s_cpu_usage = self._find(self._cpu_hw, "Load", "CPU Total")
         self._s_cpu_temp = self._find(self._cpu_hw, "Temperature", "Core Average")
         self._s_ram = self._find(self._mem_hw, "Load", "Memory")
         self._s_ssd = self._find(self._ssd_hw, "Temperature", "Temperature")
-        if self._gpu_source == "NVIDIA":
-            self._s_gpu_usage = self._find(self._gpu_hw, "Load", "GPU Core")
-            self._s_gpu_temp = self._find(self._gpu_hw, "Temperature", "GPU Hot Spot")
-        elif self._gpu_source == "Intel":
-            self._s_gpu_usage = self._find(self._gpu_hw, "Load", "D3D 3D")
-            self._s_gpu_temp = None   # 내장은 온도 센서 없음
-        else:
+        if gpu is None:
             self._s_gpu_usage = self._s_gpu_temp = None
+        else:
+            if gpu.vendor in ("nvidia", "amd"):
+                self._s_gpu_usage = self._find(self._gpu_hw, "Load", "GPU Core")
+            else:  # intel/기타 내장
+                self._s_gpu_usage = self._find(self._gpu_hw, "Load", "D3D 3D")
+            # 온도: 'GPU Hot Spot' 우선, 없으면 'GPU Core'(내장은 보통 없음→None)
+            self._s_gpu_temp = (self._find(self._gpu_hw, "Temperature", "GPU Hot Spot")
+                                or self._find(self._gpu_hw, "Temperature", "GPU Core"))
+        self._gpu_source = gpu.vendor.upper() if gpu else None
 
-        self._last_storage = time.monotonic()
+    # ---- 트레이 메뉴용 공개 API ----
+    def list_devices(self) -> dict:
+        """{category: [(ident, name, is_selected), ...]} — 메뉴 구성용."""
+        out = {}
+        for c in CATEGORIES:
+            sel = self._sel.get(c)
+            out[c] = [(d.ident, d.name, d.ident == sel) for d in self._devices[c]]
+        return out
+
+    def selection(self) -> dict:
+        """{category: ident} — config 저장용."""
+        return {c: self._sel.get(c) for c in CATEGORIES}
+
+    def select_device(self, category, ident) -> bool:
+        """카테고리의 표시 장치를 ident 로 변경하고 센서 참조를 다시 캐싱."""
+        d = next((x for x in self._devices.get(category, []) if x.ident == ident), None)
+        if d is None:
+            return False
+        self._chosen[category] = d
+        self._sel[category] = ident
+        try:
+            d.hw.Update()
+        except Exception:
+            pass
+        self._last_storage = 0.0   # 새 SSD 등도 다음 read 에서 곧장 갱신되게
+        self._resolve_all()
+        log.info("장치 선택: %s = %s", category, d.name)
+        return True
 
     def rescan(self):
-        """하드웨어를 다시 열어 센서 참조를 초기화한다(GPU 핫플러그 대응).
-
-        - 외장 GPU 연결 해제/재연결, 저장장치 추가 등으로 캐시된 센서
-          참조가 무효화됐을 때 호출한다.
-        - 수동(트레이 '기기 정보 새로고침')과 자동(read() 중 GPU 접근
-          실패) 양쪽에서 사용된다.
-        """
+        """하드웨어를 다시 열어 센서 참조를 초기화(GPU 핫플러그 폴백)."""
         try:
             if self.computer is not None:
                 self.computer.Close()
         except Exception:
             pass
         self._open_and_setup()
-
-    def _active_hw(self):
-        return [hw for hw in (self._cpu_hw, self._gpu_hw, self._mem_hw, self._ssd_hw)
-                if hw is not None]
 
     @staticmethod
     def _find(hw, stype, name):
@@ -162,7 +225,7 @@ class SensorReader:
             try:
                 self._gpu_hw.Update()
             except Exception:
-                # 외장 GPU 연결 해제 등 → 재탐색해 내장 GPU로 자동 전환
+                # 외장 GPU 연결 해제 등 → 재탐색(비정상 종료 방지)
                 rescan_needed = True
         if self._mem_hw is not None:
             try:
@@ -178,7 +241,6 @@ class SensorReader:
 
         result = self._collect()
 
-        # 이번 결과를 반환한 뒤(다음 tick 부터 새 참조 사용) 하드웨어 재탐색
         if rescan_needed:
             try:
                 self.rescan()

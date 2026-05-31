@@ -23,6 +23,7 @@ lib/
 # ── 런타임 생성물 ──────────────────────────────────
 *.log
 taskbar_monitor.log
+config.json
 tests/*.log
 tests/*_result.txt
 tests/*.output

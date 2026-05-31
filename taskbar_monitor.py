@@ -18,6 +18,7 @@
 """
 
 import ctypes
+import json
 import logging
 import os
 import subprocess
@@ -68,6 +69,26 @@ logging.basicConfig(
     encoding="utf-8",
 )
 log = logging.getLogger("taskbar_monitor")
+
+# 사용자 설정(표시 장치 선택 등) 저장 위치 — 실행 파일 폴더
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+            return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        log.exception("config 저장 실패")
 
 
 # ----------------------------------------------------------------------
@@ -143,7 +164,7 @@ import win32con
 import win32gui
 from ctypes import wintypes
 
-from sensors import SensorReader
+from sensors import CATEGORIES, SensorReader
 
 TIMER_DATA = 1
 TIMER_POS = 2
@@ -153,6 +174,8 @@ WM_TRAY = win32con.WM_APP + 1     # 트레이 아이콘 콜백 메시지
 MENU_AUTOSTART = 1001
 MENU_REFRESH = 1002
 MENU_EXIT = 1003
+DEV_CMD_BASE = 2000               # 부품별 장치 선택 메뉴 명령 ID 시작값
+CAT_LABEL = {"cpu": "CPU", "gpu": "GPU", "ram": "RAM", "ssd": "SSD"}
 TIP_TEXT = "시스템 모니터"
 ICON_PATH = os.path.join(RES_DIR, "icon.ico")
 VIEW_CLASS = "TaskbarSysMonView"  # 작업표시줄에 박히는 표시용 창
@@ -164,6 +187,12 @@ _user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_uint, ctypes
 _user32.SetTimer.restype = ctypes.c_void_p
 _user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_uint]
 _user32.KillTimer.restype = wintypes.BOOL
+
+# 라디오 체크(● 표시)용 — win32gui 에 없을 수 있어 user32 직접 사용
+_MF_BYCOMMAND = 0x0000
+_user32.CheckMenuRadioItem.argtypes = [
+    wintypes.HMENU, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+_user32.CheckMenuRadioItem.restype = wintypes.BOOL
 
 
 def set_timer(hwnd, timer_id, ms):
@@ -259,10 +288,15 @@ def deg(v):
 
 class Widget:
     def __init__(self):
-        self.reader = SensorReader()
+        self.config = load_config()
+        self.reader = SensorReader(selection=self.config.get("selection"))
+        # 첫 실행 등으로 선택이 확정되면 config 에 반영해 둔다
+        self.config["selection"] = self.reader.selection()
+        save_config(self.config)
         self.metrics = {k: None for k in ("cpu_usage", "cpu_temp", "gpu_usage",
                                           "gpu_temp", "ram_usage", "ssd_temp")}
         self.metrics["gpu_source"] = None
+        self._dev_cmd_map = {}     # 메뉴 명령 ID → (category, ident)
         self.hwnd = None           # 표시용 창(작업표시줄 자식)
         self.tray_hwnd = None      # 트레이 아이콘/메뉴용 숨김 창
         self.tray = 0         # Shell_TrayWnd (작업표시줄)
@@ -361,6 +395,34 @@ class Widget:
         win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
         log.info("트레이 아이콘 등록")
 
+    def _build_device_submenus(self, menu):
+        """부품(CPU/GPU/RAM/SSD)별 서브메뉴를 만들어 라디오로 장치 선택.
+
+        명령 ID → (category, ident) 매핑을 self._dev_cmd_map 에 채운다.
+        """
+        self._dev_cmd_map = {}
+        devices = self.reader.list_devices()
+        cmd_id = DEV_CMD_BASE
+        for c in CATEGORIES:
+            sub = win32gui.CreatePopupMenu()
+            ids, checked = [], None
+            for ident, name, is_sel in devices.get(c, []):
+                self._dev_cmd_map[cmd_id] = (c, ident)
+                win32gui.AppendMenu(sub, win32con.MF_STRING, cmd_id, name)
+                ids.append(cmd_id)
+                if is_sel:
+                    checked = cmd_id
+                cmd_id += 1
+            if not ids:
+                win32gui.AppendMenu(sub, win32con.MF_STRING | win32con.MF_GRAYED,
+                                    0, "(감지된 장치 없음)")
+            else:
+                # 최소 1개는 선택된 상태로 ● 라디오 표시
+                if checked is None:
+                    checked = ids[0]
+                _user32.CheckMenuRadioItem(sub, ids[0], ids[-1], checked, _MF_BYCOMMAND)
+            win32gui.AppendMenu(menu, win32con.MF_POPUP, sub, CAT_LABEL[c])
+
     def _show_tray_menu(self):
         auto = is_autostart_installed()
         menu = win32gui.CreatePopupMenu()
@@ -369,6 +431,7 @@ class Widget:
             MENU_AUTOSTART, "윈도우 시작 시 자동 실행")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_REFRESH, "기기 정보 새로고침")
+        self._build_device_submenus(menu)
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_EXIT, "프로그램 종료")
 
@@ -378,7 +441,7 @@ class Widget:
             menu, win32con.TPM_RIGHTBUTTON | win32con.TPM_RETURNCMD | win32con.TPM_NONOTIFY,
             x, y, 0, self.tray_hwnd, None)
         win32gui.PostMessage(self.tray_hwnd, win32con.WM_NULL, 0, 0)
-        win32gui.DestroyMenu(menu)
+        win32gui.DestroyMenu(menu)   # 서브메뉴들도 함께 정리됨
 
         if cmd == MENU_AUTOSTART:
             ok = uninstall_autostart() if auto else install_autostart()
@@ -387,6 +450,15 @@ class Widget:
             self.manual_refresh()
         elif cmd == MENU_EXIT:
             win32gui.DestroyWindow(self.tray_hwnd)     # → 정리 후 종료
+        elif cmd in self._dev_cmd_map:
+            self._select_device(*self._dev_cmd_map[cmd])
+
+    def _select_device(self, category, ident):
+        """라디오로 고른 장치를 적용하고 config 에 저장 후 즉시 다시 그린다."""
+        if self.reader.select_device(category, ident):
+            self.config["selection"] = self.reader.selection()
+            save_config(self.config)
+            self.refresh_data()
 
     def manual_refresh(self):
         """트레이 '기기 정보 새로고침' → 프로그램을 재시작해 기기를 다시 인식.
