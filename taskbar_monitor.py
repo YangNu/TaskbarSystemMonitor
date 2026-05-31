@@ -151,7 +151,8 @@ TIMER_POS = 2
 # 시스템 트레이 아이콘 / 메뉴
 WM_TRAY = win32con.WM_APP + 1     # 트레이 아이콘 콜백 메시지
 MENU_AUTOSTART = 1001
-MENU_EXIT = 1002
+MENU_REFRESH = 1002
+MENU_EXIT = 1003
 TIP_TEXT = "시스템 모니터"
 ICON_PATH = os.path.join(RES_DIR, "icon.ico")
 VIEW_CLASS = "TaskbarSysMonView"  # 작업표시줄에 박히는 표시용 창
@@ -367,6 +368,8 @@ class Widget:
             menu, win32con.MF_STRING | (win32con.MF_CHECKED if auto else win32con.MF_UNCHECKED),
             MENU_AUTOSTART, "윈도우 시작 시 자동 실행")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_REFRESH, "기기 정보 새로고침")
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_EXIT, "프로그램 종료")
 
         x, y = win32gui.GetCursorPos()
@@ -380,8 +383,24 @@ class Widget:
         if cmd == MENU_AUTOSTART:
             ok = uninstall_autostart() if auto else install_autostart()
             log.info("자동실행 토글 → %s (%s)", "해제" if auto else "등록", "성공" if ok else "실패")
+        elif cmd == MENU_REFRESH:
+            self.manual_refresh()
         elif cmd == MENU_EXIT:
             win32gui.DestroyWindow(self.tray_hwnd)     # → 정리 후 종료
+
+    def manual_refresh(self):
+        """트레이 '기기 정보 새로고침' → 센서 하드웨어를 다시 탐색/초기화.
+
+        내장 GPU만 잡힌 상태에서 외장 GPU를 새로 연결한 경우 등,
+        자동 감지가 안 되는 상황에서 수동으로 최신 기기 정보를 다시 잡는다.
+        """
+        try:
+            self.reader.rescan()
+        except Exception:
+            log.exception("기기 정보 새로고침 실패")
+        self.refresh_data()
+        log.info("기기 정보 수동 새로고침 (gpu_source=%s)",
+                 self.metrics.get("gpu_source"))
 
     def _tray_wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
