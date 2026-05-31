@@ -389,18 +389,25 @@ class Widget:
             win32gui.DestroyWindow(self.tray_hwnd)     # → 정리 후 종료
 
     def manual_refresh(self):
-        """트레이 '기기 정보 새로고침' → 센서 하드웨어를 다시 탐색/초기화.
+        """트레이 '기기 정보 새로고침' → 프로그램을 재시작해 기기를 다시 인식.
 
-        내장 GPU만 잡힌 상태에서 외장 GPU를 새로 연결한 경우 등,
-        자동 감지가 안 되는 상황에서 수동으로 최신 기기 정보를 다시 잡는다.
+        NVIDIA 센서(NVAPI)는 GPU 목록을 '프로세스 단위'로 한 번만
+        초기화/캐싱한다. 그래서 시작 시 없던 외장 GPU 는 같은 프로세스
+        안에서 Computer 를 다시 열어도(rescan) 잡히지 않는다.
+        → 새 프로세스로 재시작하면 현재 연결된 기기(외장 GPU 포함)를
+          처음부터 다시 인식한다. 새 인스턴스가 기동되며
+          close_existing_instances() 로 현재(구) 인스턴스를 닫는다.
         """
+        if FROZEN:
+            args = [sys.executable]                       # exe 직접 재실행
+        else:
+            args = [_pythonw_path(), os.path.abspath(__file__)]
         try:
-            self.reader.rescan()
+            # 이미 관리자 권한이므로 requireAdministrator exe 도 UAC 없이 실행됨.
+            subprocess.Popen(args, creationflags=_CREATE_NO_WINDOW, close_fds=True)
+            log.info("기기 정보 새로고침 → 재시작 (%s)", args[0])
         except Exception:
-            log.exception("기기 정보 새로고침 실패")
-        self.refresh_data()
-        log.info("기기 정보 수동 새로고침 (gpu_source=%s)",
-                 self.metrics.get("gpu_source"))
+            log.exception("기기 정보 새로고침(재시작) 실패")
 
     def _tray_wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
