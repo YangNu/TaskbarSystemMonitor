@@ -1,0 +1,47 @@
+# ── Python ──────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# ── 가상환경 ────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── PyInstaller 빌드 산출물 ────────────────────────
+build/
+dist/
+*.spec
+*.manifest
+
+# ── 외부 다운로드 바이너리 (LibreHardwareMonitor 수동 DLL) ──
+# HardwareMonitor pip 패키지를 사용하므로 저장소에 포함하지 않음
+lib/
+
+# ── 런타임 생성물 ──────────────────────────────────
+*.log
+taskbar_monitor.log
+tests/*.log
+tests/*_result.txt
+tests/*.output
+
+# ── 에디터 / OS ────────────────────────────────────
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.swp
+
+# ── 실행과 무관한 개발/진단/메모 ──────────────────
+# 실제 실행에 필요한 파일은 taskbar_monitor.py, sensors.py, icon.ico 뿐.
+# 아래는 개발 중 만든 보조물이라 저장소에서 제외.
+# 진단/검증 스크립트 모음
+tests/
+# cmd 출력용 테스트 프로그램
+monitor_console.py
+# 프로젝트 메모(노트)
+memory/
+# Claude 플랜/에이전트 파일
+.claude/
