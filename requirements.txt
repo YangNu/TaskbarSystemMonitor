@@ -1,0 +1,11 @@
+# 실행(runtime) 의존성  —  Windows 전용 프로그램
+# 반드시 Windows 의 (가상환경) 파이썬으로 설치할 것.
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt
+# (WSL/리눅스 파이썬에서는 pywin32 가 없어 설치 실패함)
+
+HardwareMonitor>=1.1.0              # LibreHardwareMonitorLib 래퍼(센서). pythonnet 자동 포함
+pywin32>=306; sys_platform == "win32"   # win32 GUI/트레이/윈도우 API (Windows 전용)
+
+# 참고: pythonnet 은 HardwareMonitor 의 의존성으로 자동 설치됨
+# 빌드(exe 패키징) 시에만 필요 — 실행에는 불필요:
+#   pip install pyinstaller
