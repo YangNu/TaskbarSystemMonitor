@@ -8,45 +8,74 @@ Windows 작업표시줄(`Shell_TrayWnd`)에 자식 윈도우로 임베딩하며,
 ## 구성 파일
 | 파일 | 설명 |
 |------|------|
-| `taskbar_monitor.py` | 본 프로그램(작업표시줄 임베딩 위젯 + 자동시작 등록/해제) |
-| `sensors.py` | HardwareMonitor 기반 센서 수집(확정된 6개 + 외장/내장 GPU 폴백) |
-| `requirements.txt` | 실행 의존성 목록 (Windows 전용) |
+| `taskbar_monitor.py` | 본 프로그램(작업표시줄 임베딩 위젯, 트레이 메뉴, 자동시작 등록/해제, PawnIO 설치 안내) |
+| `sensors.py` | HardwareMonitor 기반 센서 수집(부품별 장치 선택, 외장/내장 GPU 폴백, psutil 폴백) |
+| `requirements.txt` | 실행·빌드 의존성 목록 (Windows 전용) |
 | `build.bat` | PyInstaller 단일 exe 빌드 스크립트 |
 | `icon.ico` | 트레이/실행 파일 아이콘 |
 
 ## 설치 (Windows 전용)
 가상환경 파이썬으로 의존성을 설치합니다. (WSL/리눅스 파이썬에서는 `pywin32`가 없어 실패함)
 ```
-pip install -r requirements.txt
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
-주요 의존성: `HardwareMonitor`(LibreHardwareMonitorLib 래퍼, `pythonnet` 자동 포함), `pywin32`.
+| 패키지 | 용도 |
+|--------|------|
+| `HardwareMonitor` | LibreHardwareMonitorLib 0.9.6 래퍼(센서) |
+| `pythonnet` | .NET 라이브러리 로딩 |
+| `pywin32` | 작업표시줄/트레이/윈도우 API |
+| `psutil` | 센서 실패 시 CPU/RAM 사용량 폴백 |
+| `pyinstaller` (6.9+) | exe 빌드용 |
+
+### PawnIO 드라이버 (CPU 온도에 필요)
+LibreHardwareMonitor 0.9.5+ 는 CPU 온도 등 MSR 센서를 읽을 때 **PawnIO** 커널 드라이버를 사용합니다.
+설치돼 있지 않으면 CPU 온도가 `--°C` 로 표시됩니다.
+
+- 위젯 실행 시 PawnIO 가 없으면 설치 여부를 묻습니다.
+  - **예**: winget 으로 설치(진행 콘솔 표시) → 실패 시 공식 설치 파일을 받아 실행
+  - **아니요**: 이번 실행만 건너뜀
+  - **취소**: 다시 묻지 않음 (`config.json` 의 `"pawnio_never_ask": true` 를 지우면 다시 물어봄)
+- 수동 설치: `winget install namazso.PawnIO`
 
 ## 실행
 ```
 # 위젯 실행 (콘솔 없이, 관리자 권한 자동 요청)
-python taskbar_monitor.py
+.venv\Scripts\pythonw.exe taskbar_monitor.py
 
 # 처음 디버깅할 땐 콘솔이 보이는 python 으로도 가능
-python taskbar_monitor.py
+.venv\Scripts\python.exe taskbar_monitor.py
 ```
 
 ## 부팅 시 자동 실행 등록 / 해제
 관리자 권한으로 로그온 시 자동 실행되도록 **작업 스케줄러**에 등록합니다(UAC 창 없이 실행됨).
 ```
-python taskbar_monitor.py --install     # 등록
-python taskbar_monitor.py --uninstall   # 해제
+.venv\Scripts\python.exe taskbar_monitor.py --install     # 등록
+.venv\Scripts\python.exe taskbar_monitor.py --uninstall   # 해제
 ```
+트레이 메뉴의 "윈도우 시작 시 자동 실행" 항목으로도 토글할 수 있습니다.
 
 ## 단일 exe 빌드
 PyInstaller 로 `dist\TaskbarSystemMonitor.exe`(onefile, windowed, UAC 관리자 요청)를 생성합니다.
 ```
-pip install pyinstaller
 build.bat
 ```
+- `build.bat` 은 `.venv` 의 파이썬을 사용합니다. PyInstaller 는 `requirements.txt` 로 함께 설치됩니다.
+- onefile exe 는 실행 시 `%TEMP%\_MEIxxxxx` 에 압축을 풉니다. "기기 정보 새로고침"으로 재시작할 때는
+  `PYINSTALLER_RESET_ENVIRONMENT=1` 로 새 임시폴더를 쓰게 해 *Failed to remove temporary directory* 경고를 막습니다(PyInstaller 6.9+ 필요).
+
+## 트레이 메뉴 (아이콘 우클릭)
+- **CPU / GPU / RAM / SSD**: 부품별로 표시할 장치 선택 (선택은 `config.json` 에 저장)
+- **윈도우 시작 시 자동 실행**: 로그온 시 자동 실행 등록/해제
+- **기기 정보 새로고침**: 프로그램을 재시작해 새로 연결된 장치(외장 GPU 등)를 다시 인식
+- **프로그램 종료**
 
 ## 동작 메모
-- CPU·SSD 온도는 관리자 권한이 필요해, 위젯 실행 시 자동으로 권한 상승합니다.
+- CPU·SSD 온도는 관리자 권한이 필요해, 위젯 실행 시 자동으로 권한 상승합니다. CPU 온도는 추가로 PawnIO 가 필요합니다.
+- CPU 온도 센서는 `Core Average` → `CPU Package` → `Core (Tctl/Tdie)` → `Core Max` 순으로 찾습니다(세대/제조사별 이름 차이).
 - 데이터는 `REFRESH_SEC`(기본 1초)마다 갱신됩니다. SSD 온도는 `STORAGE_INTERVAL`(기본 15초)마다만 읽습니다. 둘 다 파일 상단 상수에서 조절.
-- GPU 는 외장(NVIDIA) 우선, 없으면 내장(Intel)으로 폴백하며 내장은 온도 센서가 없어 `--` 로 표시됩니다.
+- GPU 는 외장(NVIDIA → AMD) 우선, 없으면 내장(Intel)으로 폴백하며 내장은 온도 센서가 없어 `--` 로 표시됩니다.
+- 센서 초기화에 실패해도 위젯은 `--` 로 표시하며 계속 동작하고, 주기적으로 재시도합니다(CPU/RAM 사용량은 psutil 로 폴백).
+- explorer.exe 가 재시작되면 위젯과 트레이 아이콘을 자동으로 다시 붙입니다.
 - 콘솔이 없으므로 모든 동작/오류는 **`taskbar_monitor.log`** 에 기록됩니다. 문제가 생기면 이 파일을 확인하세요.
 - 색상/폭/정렬 좌표는 `taskbar_monitor.py` 상단 상수에서 조절할 수 있습니다(다크 작업표시줄 가정).

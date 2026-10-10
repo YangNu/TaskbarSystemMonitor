@@ -101,15 +101,119 @@ def is_admin() -> bool:
         return False
 
 
-def ensure_admin():
+def ensure_admin() -> bool:
+    """관리자 권한 확보를 시도한다.
+
+    이미 관리자면 True. 아니면 권한 상승 재실행을 시도하고,
+    성공하면 현재 프로세스는 종료(sys.exit), 실패(UAC 거부 등)하면
+    False 를 반환해 비관리자 모드로 계속 동작한다(CPU/SSD 온도만 제한됨).
+    """
     if is_admin():
-        return
+        return True
     # frozen(exe)이면 인자만, 스크립트 실행이면 스크립트 경로 포함해 재실행
     rest = sys.argv[1:] if FROZEN else sys.argv
     params = " ".join(f'"{a}"' for a in rest)
-    log.info("관리자 권한 없음 → 권한 상승 재실행")
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
-    sys.exit(0)
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params, None, 1)
+    except Exception:
+        rc = 0
+    if rc and rc > 32:            # ShellExecute 성공 기준: 반환값 > 32
+        log.info("관리자 권한 없음 → 권한 상승 재실행")
+        sys.exit(0)
+    log.warning("권한 상승 실패/거부(rc=%s) → 비관리자 모드로 계속 "
+                "(CPU/SSD 온도 등 일부 값은 '--' 로 표시될 수 있음)", rc)
+    return False
+
+
+# ----------------------------------------------------------------------
+# PawnIO 드라이버 (CPU 온도 등 MSR 센서에 필요)
+# ----------------------------------------------------------------------
+# LibreHardwareMonitor 0.9.5+ 는 WinRing0 대신 PawnIO 커널 드라이버를 쓴다.
+# 없으면 CPU 온도 등 다수 센서가 '--' 로 표시된다.
+PAWNIO_WINGET_ID = "namazso.PawnIO"
+PAWNIO_SETUP_URL = ("https://github.com/namazso/PawnIO.Setup/releases/latest/"
+                    "download/PawnIO_setup.exe")
+_MB_YESNOCANCEL, _MB_ICONQUESTION, _MB_ICONWARNING, _MB_ICONINFO = 0x3, 0x20, 0x30, 0x40
+_IDYES, _IDNO = 6, 7
+
+
+def is_pawnio_installed() -> bool:
+    import winreg
+    key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
+            return True
+    except OSError:
+        return False
+
+
+def _install_pawnio_winget() -> bool:
+    # 콘솔 창을 새로 띄워 winget 진행 상황(다운로드/설치)을 사용자에게 보여준다
+    try:
+        r = subprocess.run(
+            ["winget", "install", "--id", PAWNIO_WINGET_ID, "-e", "--silent",
+             "--accept-package-agreements", "--accept-source-agreements"],
+            creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=600)
+        log.info("PawnIO winget 설치 rc=%s", r.returncode)
+    except Exception:
+        log.exception("PawnIO winget 설치 실패")
+    return is_pawnio_installed()
+
+
+def _install_pawnio_download() -> bool:
+    """winget 이 없거나 실패하면 공식 설치 파일을 받아 설치 창을 띄운다."""
+    import tempfile
+    import urllib.request
+    path = os.path.join(tempfile.gettempdir(), "PawnIO_setup.exe")
+    try:
+        urllib.request.urlretrieve(PAWNIO_SETUP_URL, path)
+        subprocess.run([path], timeout=900)   # 설치 창이 닫힐 때까지 대기
+    except Exception:
+        log.exception("PawnIO 설치 파일 다운로드/실행 실패")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return is_pawnio_installed()
+
+
+def ensure_pawnio(config: dict):
+    """PawnIO 가 없으면 설치할지 묻고, 동의하면 설치한다.
+
+    예 → 설치 / 아니요 → 이번만 건너뜀 / 취소 → 다시 묻지 않음(config 저장).
+    실패하거나 거절해도 위젯은 계속 실행된다(CPU 온도 등만 '--').
+    """
+    if is_pawnio_installed() or config.get("pawnio_never_ask"):
+        return
+    ans = ctypes.windll.user32.MessageBoxW(
+        0,
+        "CPU 온도 등 일부 센서를 읽으려면 PawnIO 드라이버가 필요합니다.\n"
+        "지금 설치할까요?\n\n"
+        "예: 설치   /   아니요: 이번엔 건너뜀   /   취소: 다시 묻지 않음",
+        "Taskbar System Monitor", _MB_YESNOCANCEL | _MB_ICONQUESTION)
+    if ans == _IDNO:
+        return
+    if ans != _IDYES:
+        config["pawnio_never_ask"] = True
+        save_config(config)
+        log.info("PawnIO 설치 안내: 다시 묻지 않음")
+        return
+    log.info("PawnIO 설치 시작")
+    if _install_pawnio_winget() or _install_pawnio_download():
+        log.info("PawnIO 설치 완료")
+        ctypes.windll.user32.MessageBoxW(
+            0, "PawnIO 설치가 완료되었습니다.", "Taskbar System Monitor", _MB_ICONINFO)
+        return
+    log.warning("PawnIO 설치 실패")
+    ctypes.windll.user32.MessageBoxW(
+        0,
+        "PawnIO 설치에 실패했습니다. CPU 온도는 '--' 로 표시됩니다.\n"
+        f"직접 설치: winget install {PAWNIO_WINGET_ID}\n"
+        f"또는 {PAWNIO_SETUP_URL}",
+        "Taskbar System Monitor", _MB_ICONWARNING)
 
 
 # ----------------------------------------------------------------------
@@ -138,7 +242,9 @@ def is_autostart_installed() -> bool:
 
 
 def install_autostart() -> bool:
-    ensure_admin()
+    # 주의: 여기서 ensure_admin() 을 부르면 트레이 메뉴(wndproc) 안에서
+    # sys.exit 가 일어날 수 있어 CLI 경로(main)에서만 권한을 확보한다.
+    # 비관리자면 schtasks 가 실패하고 False 가 반환된다(로그 기록).
     if FROZEN:
         run_cmd = f'"{sys.executable}"'                       # exe 직접 실행
     else:
@@ -150,7 +256,6 @@ def install_autostart() -> bool:
 
 
 def uninstall_autostart() -> bool:
-    ensure_admin()
     r = _run_schtasks(["/Delete", "/TN", TASK_NAME, "/F"])
     log.info("uninstall schtasks rc=%s err=%s", r.returncode, r.stderr.strip())
     return r.returncode == 0
@@ -180,6 +285,11 @@ TIP_TEXT = "시스템 모니터"
 ICON_PATH = os.path.join(RES_DIR, "icon.ico")
 VIEW_CLASS = "TaskbarSysMonView"  # 작업표시줄에 박히는 표시용 창
 TRAY_CLASS = "TaskbarSysMon"      # 트레이 아이콘/메뉴/수명관리용 숨김 창
+
+# explorer.exe 재시작 시 모든 최상위 창에 브로드캐스트되는 메시지.
+# 이때 작업표시줄(부모)이 사라지며 임베딩된 위젯 창/트레이 아이콘도 함께
+# 소멸하므로, 이 메시지를 받으면 위젯과 아이콘을 다시 만든다.
+WM_TASKBARCREATED = win32gui.RegisterWindowMessage("TaskbarCreated")
 
 # win32gui 일부 버전에 SetTimer/KillTimer 가 없어 user32 직접 사용
 _user32 = ctypes.windll.user32
@@ -286,15 +396,49 @@ def deg(v):
     return "--°C" if v is None else f"{v:.1f}°C"
 
 
+METRIC_KEYS = ("cpu_usage", "cpu_temp", "gpu_usage", "gpu_temp", "ram_usage", "ssd_temp")
+
+
+class _NullReader:
+    """센서 초기화가 완전히 실패했을 때의 최후 폴백 — 값 없이('--') 계속 동작."""
+
+    def read(self):
+        m = {k: None for k in METRIC_KEYS}
+        m["gpu_source"] = None
+        return m
+
+    def list_devices(self):
+        return {c: [] for c in CATEGORIES}
+
+    def selection(self):
+        return {}
+
+    def select_device(self, category, ident):
+        return False
+
+    def close(self):
+        pass
+
+
 class Widget:
     def __init__(self):
         self.config = load_config()
-        self.reader = SensorReader(selection=self.config.get("selection"))
+        # 센서 초기화가 어떤 이유로 실패해도 위젯은 '--' 표시로 계속 뜬다
+        try:
+            self.reader = SensorReader(selection=self.config.get("selection"))
+        except Exception:
+            log.exception("센서 초기화 실패 → 값 없이('--') 계속 동작")
+            self.reader = _NullReader()
         # 첫 실행 등으로 선택이 확정되면 config 에 반영해 둔다
-        self.config["selection"] = self.reader.selection()
-        save_config(self.config)
-        self.metrics = {k: None for k in ("cpu_usage", "cpu_temp", "gpu_usage",
-                                          "gpu_temp", "ram_usage", "ssd_temp")}
+        # (초기화 실패 시 selection() 은 기존 저장값을 유지하므로 덮어써도 안전)
+        try:
+            sel = self.reader.selection()
+            if sel:
+                self.config["selection"] = sel
+                save_config(self.config)
+        except Exception:
+            log.exception("장치 선택 저장 실패")
+        self.metrics = {k: None for k in METRIC_KEYS}
         self.metrics["gpu_source"] = None
         self._dev_cmd_map = {}     # 메뉴 명령 ID → (category, ident)
         self.hwnd = None           # 표시용 창(작업표시줄 자식)
@@ -312,36 +456,86 @@ class Widget:
     def create(self):
         close_existing_instances()   # 중복 위젯 제거
         hinst = win32api.GetModuleHandle(None)
+
+        # 창 클래스는 프로세스당 1회만 등록 (재생성 시 재사용)
         wc = win32gui.WNDCLASS()
         wc.lpfnWndProc = self._wndproc
         wc.lpszClassName = VIEW_CLASS
         wc.hInstance = hinst
         wc.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
         wc.hbrBackground = 0
-        atom = win32gui.RegisterClass(wc)
+        try:
+            win32gui.RegisterClass(wc)
+        except win32gui.error:
+            pass   # 이미 등록됨
 
+        wc2 = win32gui.WNDCLASS()
+        wc2.lpfnWndProc = self._tray_wndproc
+        wc2.lpszClassName = TRAY_CLASS
+        wc2.hInstance = hinst
+        wc2.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
+        try:
+            win32gui.RegisterClass(wc2)
+        except win32gui.error:
+            pass
+
+        # 표시용 창(작업표시줄 임베딩 또는 오버레이 폴백)
+        self._create_view(hinst)
+
+        # 포그라운드 변경 시 즉시 최상위 재확보 (작업표시줄 클릭 깜빡임 방지)
+        self._winevent_cb = _WinEventProcType(self._on_foreground)
+        self._winhook = _user32.SetWinEventHook(
+            _EVENT_SYSTEM_FOREGROUND, _EVENT_SYSTEM_FOREGROUND, None,
+            self._winevent_cb, 0, 0, _WINEVENT_OUTOFCONTEXT)
+
+        # 트레이 아이콘/메뉴용 숨김 창 + 아이콘 등록
+        self.tray_hwnd = win32gui.CreateWindowEx(
+            0, TRAY_CLASS, "SysMonTray", win32con.WS_OVERLAPPED,
+            0, 0, 0, 0, 0, 0, hinst, None)   # 숨김(표시 안 함)
+        self._add_tray_icon()
+
+        self.refresh_data()
+
+    def _create_view(self, hinst):
+        """표시용 창을 만들고 작업표시줄에 임베딩(실패 시 오버레이 폴백)."""
         # 작업표시줄/트레이 영역 탐색 (위치 계산용)
         self.tray = win32gui.FindWindow("Shell_TrayWnd", None)
+        self.notify = 0
+        self.height = FALLBACK_HEIGHT
+        self.embedded = False
+        self._last_pos = None
         if self.tray:
-            self.notify = win32gui.FindWindowEx(self.tray, 0, "TrayNotifyWnd", None)
-            tr = win32gui.GetWindowRect(self.tray)
-            self.height = max(FALLBACK_HEIGHT, tr[3] - tr[1])
+            try:
+                self.notify = win32gui.FindWindowEx(self.tray, 0, "TrayNotifyWnd", None)
+                tr = win32gui.GetWindowRect(self.tray)
+                self.height = max(FALLBACK_HEIGHT, tr[3] - tr[1])
+            except Exception:
+                log.exception("작업표시줄 정보 조회 실패 → 오버레이 폴백")
+                self.notify = 0
 
         # 레이어드 + 비활성화 + 툴윈도우 팝업
         ex = win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_LAYERED
         if not (self.tray and self.notify):
             ex |= win32con.WS_EX_TOPMOST   # 작업표시줄 못 찾으면 오버레이 폴백
         self.hwnd = win32gui.CreateWindowEx(
-            ex, atom, "SysMon", win32con.WS_POPUP,
+            ex, VIEW_CLASS, "SysMon", win32con.WS_POPUP,
             0, 0, WIDTH, self.height, 0, 0, hinst, None)
 
         # 작업표시줄(Shell_TrayWnd)의 자식으로 넣고 형제 최상단으로 → XAML 위에 표시
         if self.tray and self.notify:
-            win32gui.SetParent(self.hwnd, self.tray)
-            win32gui.SetWindowLong(
-                self.hwnd, win32con.GWL_STYLE,
-                win32con.WS_CHILD | win32con.WS_VISIBLE | win32con.WS_CLIPSIBLINGS)
-            self.embedded = True
+            try:
+                win32gui.SetParent(self.hwnd, self.tray)
+                win32gui.SetWindowLong(
+                    self.hwnd, win32con.GWL_STYLE,
+                    win32con.WS_CHILD | win32con.WS_VISIBLE | win32con.WS_CLIPSIBLINGS)
+                self.embedded = True
+            except Exception:
+                log.exception("임베딩 실패 → 오버레이 폴백")
+                try:
+                    win32gui.SetParent(self.hwnd, 0)
+                except Exception:
+                    pass
+                self.embedded = False
 
         # 배경(COLORKEY 색)을 투명 처리 → 작업표시줄이 비쳐 보이고 글자만 표시
         win32gui.SetLayeredWindowAttributes(
@@ -357,24 +551,20 @@ class Widget:
         set_timer(self.hwnd, TIMER_DATA, REFRESH_SEC * 1000)
         set_timer(self.hwnd, TIMER_POS, 500)    # 위치/최상위 재확인(센서 안 읽음 → 가벼움)
 
-        # 포그라운드 변경 시 즉시 최상위 재확보 (작업표시줄 클릭 깜빡임 방지)
-        self._winevent_cb = _WinEventProcType(self._on_foreground)
-        self._winhook = _user32.SetWinEventHook(
-            _EVENT_SYSTEM_FOREGROUND, _EVENT_SYSTEM_FOREGROUND, None,
-            self._winevent_cb, 0, 0, _WINEVENT_OUTOFCONTEXT)
-
-        # 트레이 아이콘/메뉴용 숨김 창 + 아이콘 등록
-        wc2 = win32gui.WNDCLASS()
-        wc2.lpfnWndProc = self._tray_wndproc
-        wc2.lpszClassName = TRAY_CLASS
-        wc2.hInstance = hinst
-        wc2.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
-        atom2 = win32gui.RegisterClass(wc2)
-        self.tray_hwnd = win32gui.CreateWindowEx(
-            0, atom2, "SysMonTray", win32con.WS_OVERLAPPED,
-            0, 0, 0, 0, 0, 0, hinst, None)   # 숨김(표시 안 함)
+    def _reattach(self):
+        """explorer.exe 재시작(TaskbarCreated) 후 위젯 창/트레이 아이콘 재구성."""
+        log.info("작업표시줄 재생성 감지 → 위젯/트레이 아이콘 재구성")
+        try:
+            if self.hwnd and win32gui.IsWindow(self.hwnd):
+                win32gui.DestroyWindow(self.hwnd)
+        except Exception:
+            pass
+        self.hwnd = None
+        try:
+            self._create_view(win32api.GetModuleHandle(None))
+        except Exception:
+            log.exception("위젯 창 재생성 실패")
         self._add_tray_icon()
-
         self.refresh_data()
 
     # ---- 트레이 아이콘 ----
@@ -388,12 +578,24 @@ class Widget:
         except Exception:
             log.exception("아이콘 로드 실패")
         if not hicon:
-            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+            try:
+                hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+            except Exception:
+                hicon = 0
         self._hicon = hicon
         flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
         nid = (self.tray_hwnd, 0, flags, WM_TRAY, hicon, TIP_TEXT)
-        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
-        log.info("트레이 아이콘 등록")
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+            log.info("트레이 아이콘 등록")
+        except Exception:
+            # 이미 등록돼 있으면(재구성 등) 갱신으로 대체. 그래도 실패하면
+            # 아이콘만 없는 채로 위젯은 계속 동작한다.
+            try:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+                log.info("트레이 아이콘 갱신")
+            except Exception:
+                log.exception("트레이 아이콘 등록 실패(위젯은 계속 동작)")
 
     def _build_device_submenus(self, menu):
         """부품(CPU/GPU/RAM/SSD)별 서브메뉴를 만들어 라디오로 장치 선택.
@@ -476,7 +678,12 @@ class Widget:
             args = [_pythonw_path(), os.path.abspath(__file__)]
         try:
             # 이미 관리자 권한이므로 requireAdministrator exe 도 UAC 없이 실행됨.
-            subprocess.Popen(args, creationflags=_CREATE_NO_WINDOW, close_fds=True)
+            # onefile exe 가 자기 자신을 다시 띄우면 기본적으로 부모의 _MEI 임시폴더를
+            # 재사용한다 → 구 인스턴스 종료 시 사용 중인 폴더를 못 지워
+            # "Failed to remove temporary directory" 경고가 뜬다.
+            # 이 환경변수로 새 프로세스가 독립된 임시폴더를 쓰게 한다(PyInstaller 6.9+).
+            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+            subprocess.Popen(args, creationflags=_CREATE_NO_WINDOW, close_fds=True, env=env)
             log.info("기기 정보 새로고침 → 재시작 (%s)", args[0])
         except Exception:
             log.exception("기기 정보 새로고침(재시작) 실패")
@@ -484,8 +691,18 @@ class Widget:
     def _tray_wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
             if lparam == win32con.WM_RBUTTONUP:        # 우클릭 → 메뉴
-                self._show_tray_menu()
+                try:
+                    self._show_tray_menu()
+                except Exception:
+                    log.exception("트레이 메뉴 처리 실패")
             # 좌클릭 등은 반응 없음
+            return 0
+        if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+            # explorer 재시작 → 임베딩된 위젯 창/트레이 아이콘이 사라졌으므로 재구성
+            try:
+                self._reattach()
+            except Exception:
+                log.exception("작업표시줄 재구성 실패")
             return 0
         if msg == win32con.WM_DESTROY:
             self._cleanup()
@@ -529,6 +746,11 @@ class Widget:
     # ---- 트레이 아이콘 왼쪽에 위치시키고 최상단 유지 ----
     def reposition(self):
         try:
+            if not self.hwnd or not win32gui.IsWindow(self.hwnd):
+                return   # 창이 아직 없거나 파괴됨(explorer 재시작 등) → 재구성 대기
+            if self.embedded and not (win32gui.IsWindow(self.tray)
+                                      and win32gui.IsWindow(self.notify)):
+                return   # 작업표시줄이 사라짐 → TaskbarCreated 에서 재구성
             if self.embedded:
                 # 자식 좌표계(부모=Shell_TrayWnd 클라이언트) 기준으로 배치
                 nr = win32gui.GetWindowRect(self.notify)            # 트레이 영역(스크린)
@@ -552,25 +774,20 @@ class Widget:
     # ---- 데이터 갱신 ----
     def refresh_data(self):
         try:
-            self.metrics = self.reader.read()
+            data = self.reader.read()
+            if isinstance(data, dict):
+                # update() 병합 → read 가 일부 키만 줘도 기존 키가 사라지지 않음
+                self.metrics.update(data)
         except Exception:
-            log.exception("센서 read 실패")
+            log.exception("센서 read 실패 → 이전 값 유지")
         try:
             # bErase=False: 배경 지우기(WM_ERASEBKGND) 생략 → 깜빡임 방지(더블버퍼로 전체 다시 그림)
-            win32gui.InvalidateRect(self.hwnd, None, False)
+            if self.hwnd and win32gui.IsWindow(self.hwnd):
+                win32gui.InvalidateRect(self.hwnd, None, False)
         except Exception:
             pass
 
     # ---- 그리기 ----
-    def _draw_cell(self, hdc, x, y, parts):
-        # (구) 사용 안 함
-        x0 = x
-        for text, color in parts:
-            win32gui.SetTextColor(hdc, color)
-            win32gui.ExtTextOut(hdc, x0, y, 0, None, text, None)
-            cx, _ = win32gui.GetTextExtentPoint32(hdc, text)
-            x0 += cx
-
     def _text(self, hdc, x, y, text, color, right=False):
         """텍스트를 그린다. right=True 면 x를 '우측 끝'으로 보고 우측 정렬."""
         win32gui.SetTextColor(hdc, color)
@@ -613,19 +830,19 @@ class Widget:
             y0 = (row_h - fpx) // 2
             y1 = row_h + (row_h - fpx) // 2
 
-            # 좌측: CPU/GPU = 사용량 + 온도
+            # 좌측: CPU/GPU = 사용량 + 온도 (없는 키/값은 '--' 표시)
             self._text(mem_dc, LABEL_X, y0, "CPU:", cpu_c)
-            self._text(mem_dc, USAGE_RIGHT_X, y0, pct(m["cpu_usage"]), val, right=True)
-            self._text(mem_dc, TEMP_RIGHT_X, y0, deg(m["cpu_temp"]), val, right=True)
+            self._text(mem_dc, USAGE_RIGHT_X, y0, pct(m.get("cpu_usage")), val, right=True)
+            self._text(mem_dc, TEMP_RIGHT_X, y0, deg(m.get("cpu_temp")), val, right=True)
             self._text(mem_dc, LABEL_X, y1, "GPU:", gpu_c)
-            self._text(mem_dc, USAGE_RIGHT_X, y1, pct(m["gpu_usage"]), val, right=True)
-            self._text(mem_dc, TEMP_RIGHT_X, y1, deg(m["gpu_temp"]), val, right=True)
+            self._text(mem_dc, USAGE_RIGHT_X, y1, pct(m.get("gpu_usage")), val, right=True)
+            self._text(mem_dc, TEMP_RIGHT_X, y1, deg(m.get("gpu_temp")), val, right=True)
 
             # 우측: RAM(%) / SSD(°C)
             self._text(mem_dc, LABEL2_X, y0, "RAM:", ram_c)
-            self._text(mem_dc, VALUE2_RIGHT_X, y0, pct(m["ram_usage"]), val, right=True)
+            self._text(mem_dc, VALUE2_RIGHT_X, y0, pct(m.get("ram_usage")), val, right=True)
             self._text(mem_dc, LABEL2_X, y1, "SSD:", ssd_c)
-            self._text(mem_dc, VALUE2_RIGHT_X, y1, deg(m["ssd_temp"]), val, right=True)
+            self._text(mem_dc, VALUE2_RIGHT_X, y1, deg(m.get("ssd_temp")), val, right=True)
 
             # 완성된 화면을 한 번에 복사
             win32gui.BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, win32con.SRCCOPY)
@@ -679,10 +896,23 @@ def run_widget():
             pass
 
     log.info("위젯 시작")
+    # 센서 초기화(Computer.Open) 전에 확인해야 PawnIO 가 바로 사용된다
+    try:
+        ensure_pawnio(load_config())
+    except Exception:
+        log.exception("PawnIO 확인/설치 처리 실패")
     try:
         Widget().run()
     except Exception:
+        # 여기까지 오는 건 메시지 루프 수준의 복구 불가 오류뿐.
+        # pythonw 는 콘솔이 없어 조용히 사라지므로 사용자에게 알려준다.
         log.critical("위젯 비정상 종료\n%s", traceback.format_exc())
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                0, f"위젯이 비정상 종료되었습니다.\n로그: {LOG_PATH}",
+                "Taskbar System Monitor", 0x10)   # MB_ICONERROR
+        except Exception:
+            pass
         raise
     log.info("위젯 종료")
 
@@ -690,8 +920,10 @@ def run_widget():
 def main():
     argv = sys.argv[1:]
     if "--install" in argv:
+        ensure_admin()   # 상승 성공 시 새 프로세스로 재실행됨(현재 프로세스는 종료)
         print("자동시작 등록 완료" if install_autostart() else "자동시작 등록 실패(로그 확인)")
     elif "--uninstall" in argv:
+        ensure_admin()
         print("자동시작 해제 완료" if uninstall_autostart() else "자동시작 해제 실패(로그 확인)")
     else:
         run_widget()

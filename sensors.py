@@ -23,6 +23,11 @@
 import logging
 import time
 
+try:
+    import psutil            # HardwareMonitor 실패 시 CPU/RAM 사용량 폴백(없어도 동작)
+except Exception:
+    psutil = None
+
 CATEGORIES = ("cpu", "gpu", "ram", "ssd")
 KEYS = ("cpu_usage", "cpu_temp", "gpu_usage", "gpu_temp", "ram_usage", "ssd_temp")
 
@@ -46,14 +51,55 @@ class _Dev:
 
 class SensorReader:
     STORAGE_INTERVAL = 15.0   # SSD 온도 갱신 최소 간격(초)
+    RETRY_INTERVAL = 30.0     # 하드웨어 초기화 실패 시 자동 재시도 간격(초)
 
     def __init__(self, selection=None):
-        from HardwareMonitor.Hardware import Computer
-
-        self._Computer = Computer          # rescan() 에서 재사용
+        self._Computer = None              # rescan() 에서 재사용
         self.computer = None
         self._sel = dict(selection or {})  # {category: ident} 저장된 선택
-        self._open_and_setup()
+        self._devices = {c: [] for c in CATEGORIES}
+        self._chosen = {c: None for c in CATEGORIES}
+        self._clear_refs()
+        self._last_storage = 0.0
+        self._last_retry = 0.0
+
+        try:
+            from HardwareMonitor.Hardware import Computer
+            self._Computer = Computer
+        except Exception:
+            log.exception("HardwareMonitor 로드 실패 → psutil 폴백만 사용")
+
+        if psutil is not None:
+            try:
+                psutil.cpu_percent(None)   # 프라이밍(첫 호출은 0% 고정이라 버림)
+            except Exception:
+                pass
+
+        # 초기화 실패해도 예외를 밖으로 던지지 않는다 → 위젯은 '--' 표시로 계속,
+        # read() 가 RETRY_INTERVAL 마다 자동 재시도한다.
+        if self._Computer is not None:
+            try:
+                self._open_and_setup()
+            except Exception:
+                log.exception("하드웨어 초기화 실패 → 표시 가능한 정보만 사용")
+                self._safe_close()
+
+    def _clear_refs(self):
+        """센서/장치 참조를 모두 무효화(값은 '--' 로 표시됨)."""
+        self._cpu_hw = self._gpu_hw = self._mem_hw = self._ssd_hw = None
+        self._s_cpu_usage = self._s_cpu_temp = None
+        self._s_gpu_usage = self._s_gpu_temp = None
+        self._s_ram = self._s_ssd = None
+        self._gpu_source = None
+
+    def _safe_close(self):
+        try:
+            if self.computer is not None:
+                self.computer.Close()
+        except Exception:
+            pass
+        self.computer = None
+        self._clear_refs()
 
     # ---- 하드웨어 열기 + 장치 열거 + 선택 + 센서 캐싱 ----
     def _open_and_setup(self):
@@ -129,7 +175,11 @@ class SensorReader:
         self._ssd_hw = ssd.hw if ssd else None
 
         self._s_cpu_usage = self._find(self._cpu_hw, "Load", "CPU Total")
-        self._s_cpu_temp = self._find(self._cpu_hw, "Temperature", "Core Average")
+        # CPU 세대/제조사마다 센서 이름이 달라 순서대로 시도 (AMD: Tctl/Tdie)
+        self._s_cpu_temp = (self._find(self._cpu_hw, "Temperature", "Core Average")
+                            or self._find(self._cpu_hw, "Temperature", "CPU Package")
+                            or self._find(self._cpu_hw, "Temperature", "Core (Tctl/Tdie)")
+                            or self._find(self._cpu_hw, "Temperature", "Core Max"))
         self._s_ram = self._find(self._mem_hw, "Load", "Memory")
         self._s_ssd = self._find(self._ssd_hw, "Temperature", "Temperature")
         if gpu is None:
@@ -174,13 +224,20 @@ class SensorReader:
         return True
 
     def rescan(self):
-        """하드웨어를 다시 열어 센서 참조를 초기화(GPU 핫플러그 폴백)."""
+        """하드웨어를 다시 열어 센서 참조를 초기화(GPU 핫플러그 폴백).
+
+        실패해도 예외를 던지지 않는다 — 참조만 무효화하고('--' 표시)
+        read() 가 RETRY_INTERVAL 마다 다시 시도한다.
+        """
+        self._last_retry = time.monotonic()
+        self._safe_close()
+        if self._Computer is None:
+            return
         try:
-            if self.computer is not None:
-                self.computer.Close()
+            self._open_and_setup()
         except Exception:
-            pass
-        self._open_and_setup()
+            log.exception("하드웨어 재탐색 실패 → 표시 가능한 정보만 사용, 자동 재시도 예정")
+            self._safe_close()
 
     @staticmethod
     def _find(hw, stype, name):
@@ -210,11 +267,28 @@ class SensorReader:
             "gpu_source": self._gpu_source,
         }
 
+    def _psutil_fill(self, result: dict):
+        """하드웨어 센서를 못 읽을 때 psutil 로 CPU/RAM 사용량만이라도 채운다."""
+        if psutil is None:
+            return
+        try:
+            if result.get("cpu_usage") is None:
+                result["cpu_usage"] = psutil.cpu_percent(None)
+            if result.get("ram_usage") is None:
+                result["ram_usage"] = psutil.virtual_memory().percent
+        except Exception:
+            pass
+
     def read(self) -> dict:
         # CPU/GPU/RAM 은 매번, SSD 는 가끔만 Update.
         # 각 Update 를 개별 try 로 감싸 하나가 실패해도 나머지는 읽는다.
         now = time.monotonic()
         rescan_needed = False
+
+        # 초기화/재탐색이 실패한 상태면 주기적으로 자동 복구 시도
+        if self.computer is None and self._Computer is not None \
+                and (now - self._last_retry) >= self.RETRY_INTERVAL:
+            self.rescan()
 
         if self._cpu_hw is not None:
             try:
@@ -240,6 +314,7 @@ class SensorReader:
                 rescan_needed = True
 
         result = self._collect()
+        self._psutil_fill(result)
 
         if rescan_needed:
             try:
@@ -250,7 +325,4 @@ class SensorReader:
         return result
 
     def close(self):
-        try:
-            self.computer.Close()
-        except Exception:
-            pass
+        self._safe_close()
