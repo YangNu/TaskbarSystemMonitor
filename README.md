@@ -9,7 +9,7 @@ Windows 작업표시줄(`Shell_TrayWnd`)에 자식 윈도우로 임베딩하며,
 | 파일 | 설명 |
 |------|------|
 | `taskbar_monitor.py` | 본 프로그램(작업표시줄 임베딩 위젯, 트레이 메뉴, 자동시작 등록/해제, PawnIO 설치 안내) |
-| `sensors.py` | HardwareMonitor 기반 센서 수집(부품별 장치 선택, 외장/내장 GPU 폴백, psutil 폴백) |
+| `sensors.py` | HardwareMonitor 기반 센서 수집(부품별 장치 선택, 실행 중 백그라운드 재스캔, 외장/내장 GPU 폴백, psutil 폴백) |
 | `requirements.txt` | 실행·빌드 의존성 목록 (Windows 전용) |
 | `build.bat` | PyInstaller 단일 exe 빌드 스크립트 |
 | `icon.ico` | 트레이/실행 파일 아이콘 |

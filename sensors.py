@@ -6,21 +6,30 @@
 
 부품(cpu/gpu/ram/ssd)별로 스캔된 '모든' 장치를 열거하고, 카테고리마다
 표시할 장치를 1개 선택한다(기본=첫 장치, GPU 는 외장 우선, 최소 1개 선택됨).
-선택값은 taskbar_monitor 가 config.json 으로 저장/복원한다.
+사용자가 직접 고른 장치(선호)는 taskbar_monitor 가 config.json 으로 저장/복원한다.
+선호 장치가 잠시 없으면(외장 GPU 분리 등) 다른 장치로 표시하다가, 다시
+연결되면 자동으로 선호 장치로 돌아온다.
 
 경량화 포인트:
   - 선택된 장치만 Update() 한다.
   - 센서 객체 참조를 캐싱 → 매 tick 센서 목록을 다시 훑지 않음.
   - 천천히 변하는 SSD 온도는 STORAGE_INTERVAL(기본 15초)마다만 갱신.
 
-핫플러그: read() 중 선택된 GPU 의 Update() 가 실패하면(외장 GPU 연결 해제 등)
-  rescan() 으로 하드웨어를 다시 열어 비정상 종료를 막는다. 시작 시 없던
-  외장 GPU 를 새로 잡으려면 프로세스 재시작이 필요하다(NVAPI 프로세스 캐싱).
+실행 중 재스캔(request_rescan):
+  - 백그라운드 스레드에서 하드웨어를 닫고 다시 열어 장치 목록을 새로 만든다.
+    (pythonnet 은 .NET 호출 중 GIL 을 놓으므로 UI 는 멈추지 않는다)
+  - 스캔 중 read() 는 직전 값을 그대로 돌려준다.
+  - LibreHardwareMonitor 는 하드웨어를 열 때마다 NvAPI_Initialize 만 부르고
+    NvAPI_Unload 는 부르지 않는다. NVAPI 는 참조 카운트 방식이라 첫 초기화 때
+    만든 GPU 목록을 계속 쓰므로, 재스캔 전에 NVAPI 를 완전히 해제해
+    새로 연결/분리된 외장 GPU 가 반영되게 한다.
 
 관리자 권한이 있어야 CPU/SSD 온도가 읽힌다.
 """
 
+import ctypes
 import logging
+import threading
 import time
 
 try:
@@ -36,6 +45,36 @@ log = logging.getLogger("sensors")
 
 # GPU 기본 선택 우선순위(작을수록 우선): 외장(NVIDIA/AMD) > 내장(Intel)
 _GPU_PRIORITY = {"nvidia": 0, "amd": 1, "intel": 2}
+
+_NVAPI_UNLOAD_ID = 0xD22BDD7E
+
+
+def _nvapi_unload_all():
+    """프로세스에 로드된 NVAPI 를 참조 카운트 0 이 될 때까지 해제한다.
+
+    다음 NvAPI_Initialize(= 다음 Computer.Open) 때 GPU 목록을 새로 만든다.
+    DLL 자체는 메모리에 남으므로 LHM 이 가진 함수 포인터는 유효하다.
+    반환: 성공한 Unload 횟수(-1 = NVAPI 미로드/사용 불가).
+    """
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        if not k32.GetModuleHandleW("nvapi64.dll"):
+            return -1                       # NVIDIA 드라이버 미사용 → 할 일 없음
+        qi = ctypes.WinDLL("nvapi64.dll").nvapi_QueryInterface
+        qi.restype = ctypes.c_void_p
+        qi.argtypes = [ctypes.c_uint]
+        ptr = qi(_NVAPI_UNLOAD_ID)
+        if not ptr:
+            return -1
+        unload = ctypes.CFUNCTYPE(ctypes.c_int)(ptr)
+        n = 0
+        while n < 64 and unload() == 0:     # 0 = NVAPI_OK, 그 외(-4 미초기화 등)면 끝
+            n += 1
+        return n
+    except Exception:
+        log.exception("NVAPI 해제 실패(무시)")
+        return -1
 
 
 class _Dev:
@@ -54,14 +93,25 @@ class SensorReader:
     RETRY_INTERVAL = 30.0     # 하드웨어 초기화 실패 시 자동 재시도 간격(초)
 
     def __init__(self, selection=None):
-        self._Computer = None              # rescan() 에서 재사용
+        self._Computer = None              # 재스캔에서 재사용
         self.computer = None
-        self._sel = dict(selection or {})  # {category: ident} 저장된 선택
+        # 사용자가 직접 고른 장치 {category: ident}. 없으면 기본 규칙으로 선택.
+        self._pref = {c: v for c, v in dict(selection or {}).items() if v}
         self._devices = {c: [] for c in CATEGORIES}
         self._chosen = {c: None for c in CATEGORIES}
         self._clear_refs()
         self._last_storage = 0.0
         self._last_retry = 0.0
+        self._last = {k: None for k in KEYS}
+        self._last["gpu_source"] = None
+
+        # 하드웨어 접근 직렬화: read()/select_device() 와 백그라운드 재스캔이
+        # 동시에 LHM 객체를 만지지 않게 한다.
+        self._lock = threading.Lock()
+        self._scan_thread = None
+        self._scan_again = False           # 스캔 중 또 요청되면 끝나고 한 번 더
+        self.on_scan_done = None
+        self._closed = False
 
         try:
             from HardwareMonitor.Hardware import Computer
@@ -78,6 +128,7 @@ class SensorReader:
         # 초기화 실패해도 예외를 밖으로 던지지 않는다 → 위젯은 '--' 표시로 계속,
         # read() 가 RETRY_INTERVAL 마다 자동 재시도한다.
         if self._Computer is not None:
+            self._last_retry = time.monotonic()
             try:
                 self._open_and_setup()
             except Exception:
@@ -99,6 +150,8 @@ class SensorReader:
         except Exception:
             pass
         self.computer = None
+        self._devices = {c: [] for c in CATEGORIES}
+        self._chosen = {c: None for c in CATEGORIES}
         self._clear_refs()
 
     # ---- 하드웨어 열기 + 장치 열거 + 선택 + 센서 캐싱 ----
@@ -106,54 +159,54 @@ class SensorReader:
         from HardwareMonitor.Hardware import HardwareType
 
         HT = HardwareType
-        self.computer = self._Computer()
-        self.computer.IsCpuEnabled = True
-        self.computer.IsGpuEnabled = True
-        self.computer.IsMemoryEnabled = True
-        self.computer.IsStorageEnabled = True
-        self.computer.Open()
+        computer = self._Computer()
+        computer.IsCpuEnabled = True
+        computer.IsGpuEnabled = True
+        computer.IsMemoryEnabled = True
+        computer.IsStorageEnabled = True
+        self.computer = computer           # Open 실패 시에도 _safe_close 가 닫게
+        computer.Open()
 
         # 카테고리별로 모든 장치를 열거
-        self._devices = {c: [] for c in CATEGORIES}
-        for hw in self.computer.Hardware:
+        devices = {c: [] for c in CATEGORIES}
+        for hw in computer.Hardware:
             ht = hw.HardwareType
             hts = str(ht)
             ident = str(hw.Identifier)
             name = str(hw.Name)
             if ht == HT.Cpu:
-                self._devices["cpu"].append(_Dev(ident, name, hw, "cpu"))
+                devices["cpu"].append(_Dev(ident, name, hw, "cpu"))
             elif "GpuNvidia" in hts:
-                self._devices["gpu"].append(_Dev(ident, name, hw, "nvidia"))
+                devices["gpu"].append(_Dev(ident, name, hw, "nvidia"))
             elif "GpuAmd" in hts or "GpuAti" in hts:
-                self._devices["gpu"].append(_Dev(ident, name, hw, "amd"))
+                devices["gpu"].append(_Dev(ident, name, hw, "amd"))
             elif "GpuIntel" in hts:
-                self._devices["gpu"].append(_Dev(ident, name, hw, "intel"))
+                devices["gpu"].append(_Dev(ident, name, hw, "intel"))
             elif ht == HT.Memory and name == "Total Memory":
-                self._devices["ram"].append(_Dev(ident, name, hw, "ram"))
+                devices["ram"].append(_Dev(ident, name, hw, "ram"))
             elif ht == HT.Storage:
-                self._devices["ssd"].append(_Dev(ident, name, hw, "ssd"))
+                devices["ssd"].append(_Dev(ident, name, hw, "ssd"))
 
         # GPU 기본 선택은 외장(NVIDIA→AMD)을 우선
-        self._devices["gpu"].sort(key=lambda d: _GPU_PRIORITY.get(d.vendor, 9))
+        devices["gpu"].sort(key=lambda d: _GPU_PRIORITY.get(d.vendor, 9))
 
-        # 카테고리별 선택 장치 결정: 저장된 선택 우선, 없으면 첫 장치(최소 1개 선택)
-        self._chosen = {}
+        # 카테고리별 표시 장치: 선호 장치가 있으면 그것, 없으면 첫 장치(최소 1개).
+        # 선호값(_pref)은 건드리지 않는다 → 분리됐던 선호 장치가 돌아오면 자동 복귀.
+        chosen = {}
         for c in CATEGORIES:
-            devs = self._devices[c]
-            d = None
-            sel = self._sel.get(c)
-            if sel:
-                d = next((x for x in devs if x.ident == sel), None)
-            if d is None and devs:
-                d = devs[0]
-            self._chosen[c] = d
-            self._sel[c] = d.ident if d else None
+            devs = devices[c]
+            pref = self._pref.get(c)
+            d = next((x for x in devs if x.ident == pref), None) if pref else None
+            chosen[c] = d if d is not None else (devs[0] if devs else None)
 
-        log.info("장치 스캔: %s", ", ".join(
-            "%s=%d" % (c, len(self._devices[c])) for c in CATEGORIES))
+        self._devices = devices
+        self._chosen = chosen
+
+        log.info("장치 스캔: %s", " | ".join(
+            "%s=[%s]" % (c, ", ".join(d.name for d in devices[c])) for c in CATEGORIES))
 
         for c in CATEGORIES:
-            d = self._chosen[c]
+            d = chosen[c]
             if d is not None:
                 try:
                     d.hw.Update()
@@ -197,47 +250,99 @@ class SensorReader:
     # ---- 트레이 메뉴용 공개 API ----
     def list_devices(self) -> dict:
         """{category: [(ident, name, is_selected), ...]} — 메뉴 구성용."""
+        devices, chosen = self._devices, self._chosen   # 재스캔이 통째로 교체 → 스냅샷
         out = {}
         for c in CATEGORIES:
-            sel = self._sel.get(c)
-            out[c] = [(d.ident, d.name, d.ident == sel) for d in self._devices[c]]
+            cur = chosen.get(c)
+            out[c] = [(d.ident, d.name, cur is not None and d.ident == cur.ident)
+                      for d in devices.get(c, [])]
         return out
 
     def selection(self) -> dict:
-        """{category: ident} — config 저장용."""
-        return {c: self._sel.get(c) for c in CATEGORIES}
+        """{category: ident} — 사용자가 직접 고른 장치(config 저장용)."""
+        return {c: self._pref.get(c) for c in CATEGORIES if self._pref.get(c)}
+
+    def fingerprint(self) -> tuple:
+        """현재 장치 구성(카테고리별 ident 목록) — 변화 감지용."""
+        devices = self._devices
+        return tuple(tuple(d.ident for d in devices.get(c, [])) for c in CATEGORIES)
+
+    @property
+    def scanning(self) -> bool:
+        t = self._scan_thread
+        return t is not None and t.is_alive()
 
     def select_device(self, category, ident) -> bool:
         """카테고리의 표시 장치를 ident 로 변경하고 센서 참조를 다시 캐싱."""
-        d = next((x for x in self._devices.get(category, []) if x.ident == ident), None)
-        if d is None:
+        if not self._lock.acquire(timeout=0.5):   # 재스캔 중이면 포기
             return False
-        self._chosen[category] = d
-        self._sel[category] = ident
         try:
-            d.hw.Update()
-        except Exception:
-            pass
-        self._last_storage = 0.0   # 새 SSD 등도 다음 read 에서 곧장 갱신되게
-        self._resolve_all()
-        log.info("장치 선택: %s = %s", category, d.name)
+            d = next((x for x in self._devices.get(category, []) if x.ident == ident), None)
+            if d is None:
+                return False
+            self._chosen = dict(self._chosen, **{category: d})
+            self._pref[category] = ident
+            try:
+                d.hw.Update()
+            except Exception:
+                pass
+            self._last_storage = 0.0   # 새 SSD 등도 다음 read 에서 곧장 갱신되게
+            self._resolve_all()
+            log.info("장치 선택: %s = %s", category, d.name)
+            return True
+        finally:
+            self._lock.release()
+
+    # ---- 실행 중 재스캔 ----
+    def request_rescan(self, on_done=None, reason=""):
+        """백그라운드에서 장치를 다시 스캔한다(즉시 반환).
+
+        on_done(changed: bool) 은 '백그라운드 스레드'에서 호출된다 → UI 갱신은
+        호출 측이 PostMessage 등으로 UI 스레드에 넘겨야 한다.
+        이미 스캔 중이면 끝난 뒤 한 번 더 스캔한다(그 사이 생긴 변화 반영).
+        """
+        if self._closed or self._Computer is None:
+            return False
+        if on_done is not None:
+            self.on_scan_done = on_done
+        self._last_retry = time.monotonic()
+        if self.scanning:
+            self._scan_again = True
+            return True
+        log.info("장치 재스캔 요청%s", " (%s)" % reason if reason else "")
+        self._scan_thread = threading.Thread(
+            target=self._scan_worker, name="SensorRescan", daemon=True)
+        self._scan_thread.start()
         return True
 
-    def rescan(self):
-        """하드웨어를 다시 열어 센서 참조를 초기화(GPU 핫플러그 폴백).
-
-        실패해도 예외를 던지지 않는다 — 참조만 무효화하고('--' 표시)
-        read() 가 RETRY_INTERVAL 마다 다시 시도한다.
-        """
-        self._last_retry = time.monotonic()
-        self._safe_close()
-        if self._Computer is None:
-            return
-        try:
-            self._open_and_setup()
-        except Exception:
-            log.exception("하드웨어 재탐색 실패 → 표시 가능한 정보만 사용, 자동 재시도 예정")
-            self._safe_close()
+    def _scan_worker(self):
+        before = self.fingerprint()
+        while True:
+            self._scan_again = False
+            t0 = time.perf_counter()
+            with self._lock:
+                if self._closed:
+                    return
+                self._safe_close()
+                n = _nvapi_unload_all()
+                try:
+                    self._open_and_setup()
+                    ok = True
+                except Exception:
+                    log.exception("하드웨어 재스캔 실패 → 표시 가능한 정보만 사용, 자동 재시도 예정")
+                    self._safe_close()
+                    ok = False
+            changed = self.fingerprint() != before
+            log.info("장치 재스캔 %s (%.1fs, NVAPI 해제 %d회, 변경=%s)",
+                     "완료" if ok else "실패", time.perf_counter() - t0, n, changed)
+            if not self._scan_again:
+                break
+        cb = self.on_scan_done
+        if cb is not None:
+            try:
+                cb(changed)
+            except Exception:
+                log.exception("재스캔 완료 콜백 실패")
 
     @staticmethod
     def _find(hw, stype, name):
@@ -280,6 +385,19 @@ class SensorReader:
             pass
 
     def read(self) -> dict:
+        # 재스캔 중이면 하드웨어를 건드리지 않고 직전 값을 그대로 쓴다
+        if not self._lock.acquire(blocking=False):
+            return dict(self._last)
+        try:
+            result, rescan_needed = self._read_locked()
+        finally:
+            self._lock.release()
+        self._last = result
+        if rescan_needed:
+            self.request_rescan(reason="센서 갱신 실패/초기화 재시도")
+        return result
+
+    def _read_locked(self):
         # CPU/GPU/RAM 은 매번, SSD 는 가끔만 Update.
         # 각 Update 를 개별 try 로 감싸 하나가 실패해도 나머지는 읽는다.
         now = time.monotonic()
@@ -288,7 +406,7 @@ class SensorReader:
         # 초기화/재탐색이 실패한 상태면 주기적으로 자동 복구 시도
         if self.computer is None and self._Computer is not None \
                 and (now - self._last_retry) >= self.RETRY_INTERVAL:
-            self.rescan()
+            rescan_needed = True
 
         if self._cpu_hw is not None:
             try:
@@ -299,7 +417,7 @@ class SensorReader:
             try:
                 self._gpu_hw.Update()
             except Exception:
-                # 외장 GPU 연결 해제 등 → 재탐색(비정상 종료 방지)
+                # 외장 GPU 연결 해제 등 → 재스캔(비정상 종료 방지)
                 rescan_needed = True
         if self._mem_hw is not None:
             try:
@@ -315,14 +433,13 @@ class SensorReader:
 
         result = self._collect()
         self._psutil_fill(result)
-
-        if rescan_needed:
-            try:
-                self.rescan()
-            except Exception:
-                pass
-
-        return result
+        return result, rescan_needed
 
     def close(self):
-        self._safe_close()
+        self._closed = True
+        # 진행 중인 재스캔이 있으면 끝날 때까지 잠깐 기다린 뒤 닫는다
+        if self._lock.acquire(timeout=10):
+            try:
+                self._safe_close()
+            finally:
+                self._lock.release()
