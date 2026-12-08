@@ -276,6 +276,7 @@ TIMER_POS = 2
 
 # 시스템 트레이 아이콘 / 메뉴
 WM_TRAY = win32con.WM_APP + 1     # 트레이 아이콘 콜백 메시지
+WM_RESCAN_DONE = win32con.WM_APP + 2   # 백그라운드 재스캔 완료 → UI 스레드로 전달
 MENU_AUTOSTART = 1001
 MENU_REFRESH = 1002
 MENU_EXIT = 1003
@@ -416,6 +417,15 @@ class _NullReader:
     def select_device(self, category, ident):
         return False
 
+    def fingerprint(self):
+        return ()
+
+    scanning = False
+    on_scan_done = None
+
+    def request_rescan(self, on_done=None, reason=""):
+        return False
+
     def close(self):
         pass
 
@@ -451,6 +461,8 @@ class Widget:
         self._winhook = None
         self._hicon = None
         self._last_pos = None      # 마지막 배치 좌표(중복 이동 방지)
+        # 재스캔 완료(백그라운드 스레드) → 트레이 창으로 메시지 → UI 스레드에서 반영
+        self.reader.on_scan_done = self._post_scan_done
 
     # ---- 윈도우 생성 (작업표시줄 위 항상-위 오버레이) ----
     def create(self):
@@ -494,6 +506,26 @@ class Widget:
             0, 0, 0, 0, 0, 0, hinst, None)   # 숨김(표시 안 함)
         self._add_tray_icon()
 
+        self.refresh_data()
+
+    # ---- 백그라운드 재스캔 결과 반영 ----
+    def _post_scan_done(self, changed):
+        # 백그라운드 스레드에서 호출됨 → UI 스레드로 넘긴다
+        try:
+            if self.tray_hwnd:
+                win32gui.PostMessage(self.tray_hwnd, WM_RESCAN_DONE, 1 if changed else 0, 0)
+        except Exception:
+            pass
+
+    def _on_scan_done(self):
+        """(UI 스레드) 재스캔 결과 반영: 선택 저장 + 즉시 다시 그림."""
+        try:
+            sel = self.reader.selection()
+            if sel and sel != self.config.get("selection"):
+                self.config["selection"] = sel
+                save_config(self.config)
+        except Exception:
+            log.exception("장치 선택 저장 실패")
         self.refresh_data()
 
     def _create_view(self, hinst):
@@ -632,7 +664,11 @@ class Widget:
             menu, win32con.MF_STRING | (win32con.MF_CHECKED if auto else win32con.MF_UNCHECKED),
             MENU_AUTOSTART, "윈도우 시작 시 자동 실행")
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_REFRESH, "기기 정보 새로고침")
+        if self.reader.scanning:
+            win32gui.AppendMenu(menu, win32con.MF_STRING | win32con.MF_GRAYED,
+                                MENU_REFRESH, "기기 정보 새로고침 (검색 중…)")
+        else:
+            win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_REFRESH, "기기 정보 새로고침")
         self._build_device_submenus(menu)
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_EXIT, "프로그램 종료")
@@ -663,30 +699,12 @@ class Widget:
             self.refresh_data()
 
     def manual_refresh(self):
-        """트레이 '기기 정보 새로고침' → 프로그램을 재시작해 기기를 다시 인식.
+        """트레이 '기기 정보 새로고침' → 실행 중에 장치를 다시 스캔(재시작 없음).
 
-        NVIDIA 센서(NVAPI)는 GPU 목록을 '프로세스 단위'로 한 번만
-        초기화/캐싱한다. 그래서 시작 시 없던 외장 GPU 는 같은 프로세스
-        안에서 Computer 를 다시 열어도(rescan) 잡히지 않는다.
-        → 새 프로세스로 재시작하면 현재 연결된 기기(외장 GPU 포함)를
-          처음부터 다시 인식한다. 새 인스턴스가 기동되며
-          close_existing_instances() 로 현재(구) 인스턴스를 닫는다.
+        스캔은 백그라운드에서 돌고, 그동안 위젯은 직전 값을 계속 표시한다.
+        끝나면 WM_RESCAN_DONE 으로 새 장치 목록/값이 즉시 반영된다.
         """
-        if FROZEN:
-            args = [sys.executable]                       # exe 직접 재실행
-        else:
-            args = [_pythonw_path(), os.path.abspath(__file__)]
-        try:
-            # 이미 관리자 권한이므로 requireAdministrator exe 도 UAC 없이 실행됨.
-            # onefile exe 가 자기 자신을 다시 띄우면 기본적으로 부모의 _MEI 임시폴더를
-            # 재사용한다 → 구 인스턴스 종료 시 사용 중인 폴더를 못 지워
-            # "Failed to remove temporary directory" 경고가 뜬다.
-            # 이 환경변수로 새 프로세스가 독립된 임시폴더를 쓰게 한다(PyInstaller 6.9+).
-            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-            subprocess.Popen(args, creationflags=_CREATE_NO_WINDOW, close_fds=True, env=env)
-            log.info("기기 정보 새로고침 → 재시작 (%s)", args[0])
-        except Exception:
-            log.exception("기기 정보 새로고침(재시작) 실패")
+        self.reader.request_rescan(reason="수동 새로고침")
 
     def _tray_wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
@@ -696,6 +714,12 @@ class Widget:
                 except Exception:
                     log.exception("트레이 메뉴 처리 실패")
             # 좌클릭 등은 반응 없음
+            return 0
+        if msg == WM_RESCAN_DONE:
+            try:
+                self._on_scan_done()
+            except Exception:
+                log.exception("재스캔 결과 반영 실패")
             return 0
         if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
             # explorer 재시작 → 임베딩된 위젯 창/트레이 아이콘이 사라졌으므로 재구성

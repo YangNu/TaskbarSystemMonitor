@@ -61,13 +61,11 @@ PyInstaller 로 `dist\TaskbarSystemMonitor.exe`(onefile, windowed, UAC 관리자
 build.bat
 ```
 - `build.bat` 은 `.venv` 의 파이썬을 사용합니다. PyInstaller 는 `requirements.txt` 로 함께 설치됩니다.
-- onefile exe 는 실행 시 `%TEMP%\_MEIxxxxx` 에 압축을 풉니다. "기기 정보 새로고침"으로 재시작할 때는
-  `PYINSTALLER_RESET_ENVIRONMENT=1` 로 새 임시폴더를 쓰게 해 *Failed to remove temporary directory* 경고를 막습니다(PyInstaller 6.9+ 필요).
 
 ## 트레이 메뉴 (아이콘 우클릭)
 - **CPU / GPU / RAM / SSD**: 부품별로 표시할 장치 선택 (선택은 `config.json` 에 저장)
 - **윈도우 시작 시 자동 실행**: 로그온 시 자동 실행 등록/해제
-- **기기 정보 새로고침**: 프로그램을 재시작해 새로 연결된 장치(외장 GPU 등)를 다시 인식
+- **기기 정보 새로고침**: 실행 중에 장치를 다시 스캔해 바로 반영(재시작 없음).
 - **프로그램 종료**
 
 ## 동작 메모
