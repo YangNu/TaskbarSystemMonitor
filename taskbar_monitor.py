@@ -24,6 +24,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -275,6 +276,14 @@ from sensors import CATEGORIES, SensorReader
 TIMER_DATA = 1
 TIMER_POS = 2
 TIMER_RESCAN = 3                  # (트레이 창) 장치 변경 디바운스/재시도 타이머
+TIMER_WATCH = 4                   # (트레이 창) 작업표시줄/모니터 변화 감시 타이머
+WATCH_MS = 2000
+
+# 다중 모니터: 보조 작업표시줄(Shell_SecondaryTrayWnd)에는 TrayNotifyWnd 가 없어
+# UI Automation 으로 시계 등 'SystemTray.*' 버튼의 왼쪽 끝을 찾는다(백그라운드).
+# 못 찾으면 작업표시줄 오른쪽 끝에서 이 폭(96 DPI 기준, 배율 적용)만큼 비운다.
+SECONDARY_TRAY_FALLBACK_W = 120
+TRAY_PROBE_SEC = 3.0              # 보조 작업표시줄 시계 영역 재측정 주기(초)
 
 # 장치 연결/분리 자동 감지 → 실행 중 재스캔
 RESCAN_DEBOUNCE_MS = 1500         # 연속 이벤트를 모아 한 번만 스캔
@@ -293,6 +302,7 @@ MENU_AUTOSTART = 1001
 MENU_REFRESH = 1002
 MENU_EXIT = 1003
 DEV_CMD_BASE = 2000               # 부품별 장치 선택 메뉴 명령 ID 시작값
+MON_CMD_BASE = 3000               # 표시 모니터 선택 메뉴 명령 ID 시작값
 CAT_LABEL = {"cpu": "CPU", "gpu": "GPU", "ram": "RAM", "ssd": "SSD"}
 TIP_TEXT = "시스템 모니터"
 ICON_PATH = os.path.join(RES_DIR, "icon.ico")
@@ -397,6 +407,98 @@ def close_existing_instances():
         time.sleep(0.05)
 
 
+# ----------------------------------------------------------------------
+# 다중 모니터 / 작업표시줄 탐색
+# ----------------------------------------------------------------------
+_MONITOR_DEFAULTTONEAREST = 2
+_user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+_user32.GetDpiForWindow.restype = ctypes.c_uint
+
+
+def list_monitors():
+    """[(device, (l, t, r, b), is_primary)] — 왼쪽→오른쪽(위→아래) 순."""
+    out = []
+    try:
+        for hmon, _, _ in win32api.EnumDisplayMonitors():
+            info = win32api.GetMonitorInfo(hmon)
+            out.append((info["Device"], tuple(info["Monitor"]), bool(info["Flags"] & 1)))
+    except Exception:
+        log.exception("모니터 열거 실패")
+    out.sort(key=lambda m: (m[1][0], m[1][1]))
+    return out
+
+
+def find_taskbars():
+    """{monitor device: (hwnd, is_primary_taskbar)} — 모니터별 작업표시줄 창."""
+    bars = {}
+
+    def cb(h, _):
+        try:
+            cn = win32gui.GetClassName(h)
+            if cn in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                hmon = win32api.MonitorFromWindow(h, _MONITOR_DEFAULTTONEAREST)
+                dev = win32api.GetMonitorInfo(hmon)["Device"]
+                primary = cn == "Shell_TrayWnd"
+                if dev not in bars or primary:   # 같은 모니터면 주 작업표시줄 우선
+                    bars[dev] = (h, primary)
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(cb, None)
+    except Exception:
+        log.exception("작업표시줄 열거 실패")
+    return bars
+
+
+def window_scale(hwnd) -> float:
+    try:
+        dpi = _user32.GetDpiForWindow(hwnd)
+        return dpi / 96.0 if dpi else 1.0
+    except Exception:
+        return 1.0
+
+
+_uia = None   # (AutomationElement, TreeScope, Condition, IntPtr) — 지연 로드
+
+
+def probe_tray_left(taskbar_hwnd):
+    """UI Automation 으로 작업표시줄의 'SystemTray.*' 버튼들 중 가장 왼쪽 x(스크린)를 구한다.
+
+    백그라운드 스레드에서만 호출할 것(UI 스레드에서 부르면 우리 창이
+    WM_GETOBJECT 에 응답하지 못해 서로 기다릴 수 있음). 실패 시 None.
+    """
+    global _uia
+    try:
+        if _uia is None:
+            import clr
+            k = ", Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35"
+            clr.AddReference("UIAutomationTypes" + k)
+            clr.AddReference("UIAutomationClient" + k)
+            import System
+            from System.Windows.Automation import AutomationElement, Condition, TreeScope
+            _uia = (AutomationElement, TreeScope, Condition, System.IntPtr)
+        AutomationElement, TreeScope, Condition, IntPtr = _uia
+        tl, _, tr, _ = win32gui.GetWindowRect(taskbar_hwnd)
+        mid = (tl + tr) // 2
+        root = AutomationElement.FromHandle(IntPtr(int(taskbar_hwnd)))
+        left = None
+        for e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition):
+            c = e.Current
+            if not str(c.ClassName).startswith("SystemTray."):
+                continue
+            r = c.BoundingRectangle
+            if r.Width <= 0 or r.Left < mid:      # 오른쪽 절반의 트레이 버튼만
+                continue
+            x = int(r.Left)
+            left = x if left is None else min(left, x)
+        return left
+    except Exception:
+        log.debug("트레이 영역 UIA 측정 실패", exc_info=True)
+        return None
+
+
 def rgb(c):
     return win32api.RGB(*c)
 
@@ -465,8 +567,14 @@ class Widget:
         self._dev_cmd_map = {}     # 메뉴 명령 ID → (category, ident)
         self.hwnd = None           # 표시용 창(작업표시줄 자식)
         self.tray_hwnd = None      # 트레이 아이콘/메뉴용 숨김 창
-        self.tray = 0         # Shell_TrayWnd (작업표시줄)
-        self.notify = 0       # TrayNotifyWnd (트레이 아이콘 영역)
+        self.tray = 0         # 붙어 있는 작업표시줄(Shell_TrayWnd / Shell_SecondaryTrayWnd)
+        self.tray_primary = True   # 주 작업표시줄 여부
+        self.monitor_dev = None    # 표시 중인 모니터 장치명(\\.\DISPLAYn)
+        self.notify = 0       # TrayNotifyWnd (주 작업표시줄의 트레이 아이콘 영역)
+        self._tray_left = None     # 보조 작업표시줄 트레이 영역 왼쪽 x(UIA 측정값)
+        self._last_rebuild = 0.0
+        self._stop = threading.Event()   # 백그라운드 측정 스레드 종료 신호
+        self._mon_cmd_map = {}     # 메뉴 명령 ID → monitor device
         self.height = FALLBACK_HEIGHT
         self.embedded = False      # True=작업표시줄 자식, False=오버레이 폴백
         self._winevent_cb = None   # 포그라운드 훅 콜백(GC 방지용 보관)
@@ -521,6 +629,8 @@ class Widget:
             0, 0, 0, 0, 0, 0, hinst, None)   # 숨김(표시 안 함)
         self._add_tray_icon()
         self._register_device_notifications()
+        set_timer(self.tray_hwnd, TIMER_WATCH, WATCH_MS)   # 모니터/작업표시줄 변화 감시
+        threading.Thread(target=self._tray_probe_loop, name="TrayProbe", daemon=True).start()
 
         self.refresh_data()
 
@@ -571,33 +681,54 @@ class Widget:
             else:
                 self._auto_retries = 0
 
+    def _pick_taskbar(self):
+        """설정된 모니터의 작업표시줄을 고른다. 없으면 주 작업표시줄.
+
+        반환: (taskbar hwnd 또는 0, is_primary_taskbar, monitor device)
+        """
+        bars = find_taskbars()
+        want = self.config.get("monitor")
+        if want and want in bars:
+            h, primary = bars[want]
+            return h, primary, want
+        if want:
+            log.info("선택한 모니터(%s)의 작업표시줄 없음 → 주 작업표시줄에 표시", want)
+        for dev, (h, primary) in bars.items():
+            if primary:
+                return h, True, dev
+        return 0, True, None
+
     def _create_view(self, hinst):
         """표시용 창을 만들고 작업표시줄에 임베딩(실패 시 오버레이 폴백)."""
         # 작업표시줄/트레이 영역 탐색 (위치 계산용)
-        self.tray = win32gui.FindWindow("Shell_TrayWnd", None)
+        self.tray, self.tray_primary, self.monitor_dev = self._pick_taskbar()
         self.notify = 0
         self.height = FALLBACK_HEIGHT
         self.embedded = False
         self._last_pos = None
+        self._tray_left = None      # 보조 작업표시줄: UIA 로 잰 트레이 영역 왼쪽 x(스크린)
         if self.tray:
             try:
-                self.notify = win32gui.FindWindowEx(self.tray, 0, "TrayNotifyWnd", None)
+                if self.tray_primary:
+                    self.notify = win32gui.FindWindowEx(self.tray, 0, "TrayNotifyWnd", None)
                 tr = win32gui.GetWindowRect(self.tray)
                 self.height = max(FALLBACK_HEIGHT, tr[3] - tr[1])
             except Exception:
                 log.exception("작업표시줄 정보 조회 실패 → 오버레이 폴백")
                 self.notify = 0
+        # 주 작업표시줄은 TrayNotifyWnd 기준, 보조는 오른쪽 끝(시계) 기준으로 배치
+        can_embed = bool(self.tray) and (self.notify or not self.tray_primary)
 
         # 레이어드 + 비활성화 + 툴윈도우 팝업
         ex = win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_LAYERED
-        if not (self.tray and self.notify):
+        if not can_embed:
             ex |= win32con.WS_EX_TOPMOST   # 작업표시줄 못 찾으면 오버레이 폴백
         self.hwnd = win32gui.CreateWindowEx(
             ex, VIEW_CLASS, "SysMon", win32con.WS_POPUP,
             0, 0, WIDTH, self.height, 0, 0, hinst, None)
 
-        # 작업표시줄(Shell_TrayWnd)의 자식으로 넣고 형제 최상단으로 → XAML 위에 표시
-        if self.tray and self.notify:
+        # 작업표시줄의 자식으로 넣고 형제 최상단으로 → XAML 위에 표시
+        if can_embed:
             try:
                 win32gui.SetParent(self.hwnd, self.tray)
                 win32gui.SetWindowLong(
@@ -619,28 +750,72 @@ class Widget:
         win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWNOACTIVATE)
 
         if self.embedded:
-            log.info("작업표시줄 자식 임베딩 (height=%d)", self.height)
+            log.info("작업표시줄 자식 임베딩 (%s, %s, height=%d)", self.monitor_dev,
+                     "주 작업표시줄" if self.tray_primary else "보조 작업표시줄", self.height)
         else:
             log.warning("작업표시줄 못 찾음 → 화면 우하단 오버레이 (height=%d)", self.height)
 
         set_timer(self.hwnd, TIMER_DATA, REFRESH_SEC * 1000)
         set_timer(self.hwnd, TIMER_POS, 500)    # 위치/최상위 재확인(센서 안 읽음 → 가벼움)
 
-    def _reattach(self):
-        """explorer.exe 재시작(TaskbarCreated) 후 위젯 창/트레이 아이콘 재구성."""
-        log.info("작업표시줄 재생성 감지 → 위젯/트레이 아이콘 재구성")
+    def _rebuild_view(self):
+        """표시용 창만 다시 만든다(모니터 변경/작업표시줄 재생성)."""
         try:
             if self.hwnd and win32gui.IsWindow(self.hwnd):
                 win32gui.DestroyWindow(self.hwnd)
         except Exception:
             pass
         self.hwnd = None
+        self._last_rebuild = time.monotonic()
         try:
             self._create_view(win32api.GetModuleHandle(None))
         except Exception:
             log.exception("위젯 창 재생성 실패")
-        self._add_tray_icon()
         self.refresh_data()
+
+    def _reattach(self):
+        """explorer.exe 재시작(TaskbarCreated) 후 위젯 창/트레이 아이콘 재구성."""
+        log.info("작업표시줄 재생성 감지 → 위젯/트레이 아이콘 재구성")
+        self._rebuild_view()
+        self._add_tray_icon()
+
+    # ---- 작업표시줄/모니터 변화 감시 (트레이 창 타이머, 2초) ----
+    def _watch_taskbars(self):
+        """모니터 연결/분리, 보조 작업표시줄 생성/소멸에 맞춰 위젯을 다시 붙인다."""
+        reason = None
+        if not self.hwnd or not win32gui.IsWindow(self.hwnd):
+            reason = "위젯 창 소멸"
+        elif self.embedded and not win32gui.IsWindow(self.tray):
+            reason = "작업표시줄 소멸"
+        else:
+            bars = find_taskbars()
+            want = self.config.get("monitor")
+            if want and want != self.monitor_dev and want in bars:
+                reason = "선택한 모니터의 작업표시줄 나타남"
+            elif self.embedded and self.monitor_dev not in bars:
+                reason = "모니터 구성 변경"
+            elif not self.embedded and bars \
+                    and time.monotonic() - self._last_rebuild >= 10:
+                reason = "작업표시줄 나타남(오버레이 → 임베딩)"
+        if reason:
+            log.info("%s → 위젯 다시 배치", reason)
+            self._rebuild_view()
+
+    # ---- 보조 작업표시줄 트레이 영역 측정 (백그라운드 스레드) ----
+    def _tray_probe_loop(self):
+        while not self._stop.wait(TRAY_PROBE_SEC if self._tray_left is not None else 1.0):
+            tray = self.tray
+            if not (self.embedded and tray and not self.tray_primary):
+                continue
+            try:
+                if not win32gui.IsWindow(tray):
+                    continue
+                left = probe_tray_left(tray)
+                if tray == self.tray and left != self._tray_left:
+                    self._tray_left = left
+                    log.info("보조 작업표시줄 트레이 영역 x=%s", left)
+            except Exception:
+                log.debug("트레이 영역 측정 실패", exc_info=True)
 
     # ---- 트레이 아이콘 ----
     def _add_tray_icon(self):
@@ -714,6 +889,8 @@ class Widget:
             win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_REFRESH, "기기 정보 새로고침")
         self._build_device_submenus(menu)
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        self._build_monitor_submenu(menu)
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, MENU_EXIT, "프로그램 종료")
 
         x, y = win32gui.GetCursorPos()
@@ -733,6 +910,41 @@ class Widget:
             win32gui.DestroyWindow(self.tray_hwnd)     # → 정리 후 종료
         elif cmd in self._dev_cmd_map:
             self._select_device(*self._dev_cmd_map[cmd])
+        elif cmd in self._mon_cmd_map:
+            self._select_monitor(self._mon_cmd_map[cmd])
+
+    def _build_monitor_submenu(self, menu):
+        """'표시 모니터' 서브메뉴: 모니터별 라디오(현재 위젯이 떠 있는 모니터에 ●)."""
+        self._mon_cmd_map = {}
+        sub = win32gui.CreatePopupMenu()
+        bars = find_taskbars()
+        ids, checked = [], None
+        for i, (dev, r, primary) in enumerate(list_monitors(), 1):
+            cmd_id = MON_CMD_BASE + i
+            label = "모니터 %d  —  %d×%d" % (i, r[2] - r[0], r[3] - r[1])
+            if primary:
+                label += "  (주 모니터)"
+            if dev not in bars:
+                label += "  [작업표시줄 없음]"
+            win32gui.AppendMenu(sub, win32con.MF_STRING, cmd_id, label)
+            self._mon_cmd_map[cmd_id] = dev
+            ids.append(cmd_id)
+            if dev == self.monitor_dev:
+                checked = cmd_id
+        if not ids:
+            win32gui.AppendMenu(sub, win32con.MF_STRING | win32con.MF_GRAYED, 0,
+                                "(감지된 모니터 없음)")
+        elif checked is not None:
+            _user32.CheckMenuRadioItem(sub, ids[0], ids[-1], checked, _MF_BYCOMMAND)
+        win32gui.AppendMenu(menu, win32con.MF_POPUP, sub, "표시 모니터")
+
+    def _select_monitor(self, dev):
+        """고른 모니터의 작업표시줄로 위젯을 옮기고 config 에 저장."""
+        self.config["monitor"] = dev
+        save_config(self.config)
+        log.info("표시 모니터 선택: %s", dev)
+        if dev != self.monitor_dev:
+            self._rebuild_view()
 
     def _select_device(self, category, ident):
         """라디오로 고른 장치를 적용하고 config 에 저장 후 즉시 다시 그린다."""
@@ -766,6 +978,12 @@ class Widget:
                          "연결" if wparam == _DBT_DEVICEARRIVAL else "분리")
                 self._on_device_change()
             return 1   # TRUE
+        if msg == win32con.WM_TIMER and wparam == TIMER_WATCH:
+            try:
+                self._watch_taskbars()
+            except Exception:
+                log.exception("작업표시줄 감시 실패")
+            return 0
         if msg == win32con.WM_TIMER and wparam == TIMER_RESCAN:
             kill_timer(hwnd, TIMER_RESCAN)
             self.reader.request_rescan(reason="장치 변경 감지")
@@ -794,8 +1012,10 @@ class Widget:
             win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (self.tray_hwnd, 0))
         except Exception:
             pass
+        self._stop.set()
         try:
             kill_timer(self.tray_hwnd, TIMER_RESCAN)
+            kill_timer(self.tray_hwnd, TIMER_WATCH)
         except Exception:
             pass
         for h in self._dev_notify:
@@ -837,13 +1057,20 @@ class Widget:
         try:
             if not self.hwnd or not win32gui.IsWindow(self.hwnd):
                 return   # 창이 아직 없거나 파괴됨(explorer 재시작 등) → 재구성 대기
-            if self.embedded and not (win32gui.IsWindow(self.tray)
-                                      and win32gui.IsWindow(self.notify)):
-                return   # 작업표시줄이 사라짐 → TaskbarCreated 에서 재구성
+            if self.embedded and not (win32gui.IsWindow(self.tray) and (
+                    not self.tray_primary or win32gui.IsWindow(self.notify))):
+                return   # 작업표시줄이 사라짐 → 감시 타이머/TaskbarCreated 에서 재구성
             if self.embedded:
-                # 자식 좌표계(부모=Shell_TrayWnd 클라이언트) 기준으로 배치
-                nr = win32gui.GetWindowRect(self.notify)            # 트레이 영역(스크린)
-                px, _ = win32gui.ScreenToClient(self.tray, (nr[0], nr[1]))
+                # 트레이 영역 왼쪽 x(스크린): 주=TrayNotifyWnd, 보조=UIA 측정값(없으면 추정)
+                tr = win32gui.GetWindowRect(self.tray)
+                if self.tray_primary:
+                    anchor = win32gui.GetWindowRect(self.notify)[0]
+                elif self._tray_left is not None and tr[0] < self._tray_left <= tr[2]:
+                    anchor = self._tray_left
+                else:
+                    anchor = tr[2] - int(SECONDARY_TRAY_FALLBACK_W * window_scale(self.tray))
+                # 자식 좌표계(부모=작업표시줄 클라이언트) 기준으로 배치
+                px, _ = win32gui.ScreenToClient(self.tray, (anchor, tr[1]))
                 cl, ct, cr, cb = win32gui.GetClientRect(self.tray)
                 x = px - WIDTH - TRAY_GAP
                 y = (cb - ct - self.height) // 2
@@ -853,10 +1080,16 @@ class Widget:
                     self._last_pos = (x, y)
                 raise_to_top(self.hwnd)                              # 형제 최상단(z변경 없으면 무동작)
             else:
-                # 오버레이 폴백: 화면 우하단, 항상 위
-                sw = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
-                sh = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
-                set_topmost(self.hwnd, sw - WIDTH - 220, sh - self.height, WIDTH, self.height)
+                # 오버레이 폴백: 선택한(없으면 주) 모니터 우하단, 항상 위
+                mons = list_monitors()
+                want = self.config.get("monitor")
+                m = next((r for d, r, _ in mons if d == want), None) \
+                    or next((r for _, r, p in mons if p), None)
+                if m is None:
+                    m = (0, 0, win32api.GetSystemMetrics(win32con.SM_CXSCREEN),
+                         win32api.GetSystemMetrics(win32con.SM_CYSCREEN))
+                set_topmost(self.hwnd, m[2] - WIDTH - 220, m[3] - self.height,
+                            WIDTH, self.height)
         except Exception:
             log.exception("reposition 실패")
 
