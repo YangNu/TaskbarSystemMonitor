@@ -8,6 +8,7 @@
   - Windows 작업표시줄(Shell_TrayWnd)에 자식 윈도우로 임베딩(XMeters/TrafficMonitor 방식)
     * 임베딩 실패 시 화면 우하단 '항상 위' 오버레이로 폴백
   - REFRESH_SEC 초마다 갱신
+  - GPU/디스크 연결·분리를 자동 감지해 실행 중에 장치 목록을 재스캔(재시작 없음)
   - CPU/SSD 온도 때문에 관리자 권한 필요 → 없으면 자동 권한 상승
   - 콘솔이 없으므로 모든 동작/오류를 taskbar_monitor.log 에 기록
 
@@ -273,6 +274,17 @@ from sensors import CATEGORIES, SensorReader
 
 TIMER_DATA = 1
 TIMER_POS = 2
+TIMER_RESCAN = 3                  # (트레이 창) 장치 변경 디바운스/재시도 타이머
+
+# 장치 연결/분리 자동 감지 → 실행 중 재스캔
+RESCAN_DEBOUNCE_MS = 1500         # 연속 이벤트를 모아 한 번만 스캔
+RESCAN_RETRY_MS = 4000            # 드라이버 준비가 늦어 변화가 안 잡히면 재시도 간격
+RESCAN_RETRIES = 3                # 재시도 횟수(외장 GPU 드라이버 초기화 지연 대비)
+_DBT_DEVICEARRIVAL = 0x8000
+_DBT_DEVICEREMOVECOMPLETE = 0x8004
+# 감시할 장치 인터페이스: 디스플레이 어댑터(GPU), 디스크(SSD)
+_GUID_DEVINTERFACE_DISPLAY_ADAPTER = "{5B45201D-F2F2-4F3B-85BB-30FF1F953599}"
+_GUID_DEVINTERFACE_DISK = "{53F56307-B6BF-11D0-94F2-00A0C91EFB8B}"
 
 # 시스템 트레이 아이콘 / 메뉴
 WM_TRAY = win32con.WM_APP + 1     # 트레이 아이콘 콜백 메시지
@@ -461,6 +473,9 @@ class Widget:
         self._winhook = None
         self._hicon = None
         self._last_pos = None      # 마지막 배치 좌표(중복 이동 방지)
+        self._dev_notify = []      # RegisterDeviceNotification 핸들
+        self._auto_retries = 0     # 자동 재스캔 남은 재시도 횟수
+        self._auto_fp = None       # 장치 변경 감지 시점의 장치 구성
         # 재스캔 완료(백그라운드 스레드) → 트레이 창으로 메시지 → UI 스레드에서 반영
         self.reader.on_scan_done = self._post_scan_done
 
@@ -505,10 +520,30 @@ class Widget:
             0, TRAY_CLASS, "SysMonTray", win32con.WS_OVERLAPPED,
             0, 0, 0, 0, 0, 0, hinst, None)   # 숨김(표시 안 함)
         self._add_tray_icon()
+        self._register_device_notifications()
 
         self.refresh_data()
 
-    # ---- 백그라운드 재스캔 결과 반영 ----
+    # ---- 장치 연결/분리 감지 ----
+    def _register_device_notifications(self):
+        """GPU/디스크 인터페이스 도착·제거 시 WM_DEVICECHANGE 를 받도록 등록."""
+        import win32gui_struct
+        for guid in (_GUID_DEVINTERFACE_DISPLAY_ADAPTER, _GUID_DEVINTERFACE_DISK):
+            try:
+                filt = win32gui_struct.PackDEV_BROADCAST_DEVICEINTERFACE(guid)
+                h = win32gui.RegisterDeviceNotification(
+                    self.tray_hwnd, filt, win32con.DEVICE_NOTIFY_WINDOW_HANDLE)
+                self._dev_notify.append(h)
+            except Exception:
+                log.exception("장치 변경 알림 등록 실패 (%s) → 수동 새로고침만 가능", guid)
+
+    def _on_device_change(self):
+        """장치 이벤트 → 디바운스 후 백그라운드 재스캔(이벤트가 몰려도 1회)."""
+        if not self._auto_retries:
+            self._auto_fp = self.reader.fingerprint()
+        self._auto_retries = RESCAN_RETRIES
+        set_timer(self.tray_hwnd, TIMER_RESCAN, RESCAN_DEBOUNCE_MS)   # 같은 ID → 재설정
+
     def _post_scan_done(self, changed):
         # 백그라운드 스레드에서 호출됨 → UI 스레드로 넘긴다
         try:
@@ -527,6 +562,14 @@ class Widget:
         except Exception:
             log.exception("장치 선택 저장 실패")
         self.refresh_data()
+        # 자동 감지였는데 아직 변화가 없으면(드라이버 준비 지연) 잠시 후 다시 스캔
+        if self._auto_retries:
+            if self.reader.fingerprint() == self._auto_fp:
+                self._auto_retries -= 1
+                if self._auto_retries:
+                    set_timer(self.tray_hwnd, TIMER_RESCAN, RESCAN_RETRY_MS)
+            else:
+                self._auto_retries = 0
 
     def _create_view(self, hinst):
         """표시용 창을 만들고 작업표시줄에 임베딩(실패 시 오버레이 폴백)."""
@@ -704,6 +747,8 @@ class Widget:
         스캔은 백그라운드에서 돌고, 그동안 위젯은 직전 값을 계속 표시한다.
         끝나면 WM_RESCAN_DONE 으로 새 장치 목록/값이 즉시 반영된다.
         """
+        self._auto_retries = 0
+        kill_timer(self.tray_hwnd, TIMER_RESCAN)
         self.reader.request_rescan(reason="수동 새로고침")
 
     def _tray_wndproc(self, hwnd, msg, wparam, lparam):
@@ -714,6 +759,16 @@ class Widget:
                 except Exception:
                     log.exception("트레이 메뉴 처리 실패")
             # 좌클릭 등은 반응 없음
+            return 0
+        if msg == win32con.WM_DEVICECHANGE:
+            if wparam in (_DBT_DEVICEARRIVAL, _DBT_DEVICEREMOVECOMPLETE):
+                log.info("장치 %s 감지 → 재스캔 예약",
+                         "연결" if wparam == _DBT_DEVICEARRIVAL else "분리")
+                self._on_device_change()
+            return 1   # TRUE
+        if msg == win32con.WM_TIMER and wparam == TIMER_RESCAN:
+            kill_timer(hwnd, TIMER_RESCAN)
+            self.reader.request_rescan(reason="장치 변경 감지")
             return 0
         if msg == WM_RESCAN_DONE:
             try:
@@ -739,6 +794,16 @@ class Widget:
             win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (self.tray_hwnd, 0))
         except Exception:
             pass
+        try:
+            kill_timer(self.tray_hwnd, TIMER_RESCAN)
+        except Exception:
+            pass
+        for h in self._dev_notify:
+            try:
+                win32gui.UnregisterDeviceNotification(h)
+            except Exception:
+                pass
+        self._dev_notify = []
         try:
             kill_timer(self.hwnd, TIMER_DATA)
             kill_timer(self.hwnd, TIMER_POS)
