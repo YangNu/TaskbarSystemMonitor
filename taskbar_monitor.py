@@ -428,27 +428,34 @@ def list_monitors():
     return out
 
 
-def find_taskbars():
-    """{monitor device: (hwnd, is_primary_taskbar)} — 모니터별 작업표시줄 창."""
-    bars = {}
-
-    def cb(h, _):
-        try:
-            cn = win32gui.GetClassName(h)
-            if cn in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                hmon = win32api.MonitorFromWindow(h, _MONITOR_DEFAULTTONEAREST)
-                dev = win32api.GetMonitorInfo(hmon)["Device"]
-                primary = cn == "Shell_TrayWnd"
-                if dev not in bars or primary:   # 같은 모니터면 주 작업표시줄 우선
-                    bars[dev] = (h, primary)
-        except Exception:
-            pass
-        return True
-
+def monitor_of(hwnd):
     try:
-        win32gui.EnumWindows(cb, None)
+        return win32api.GetMonitorInfo(
+            win32api.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST))["Device"]
     except Exception:
-        log.exception("작업표시줄 열거 실패")
+        return None
+
+
+def find_taskbars():
+    """{monitor device: (hwnd, is_primary_taskbar)} — 모니터별 작업표시줄 창.
+
+    EnumWindows 는 빠른 설정/알림 패널 등이 열려 있는 동안 작업표시줄을 다른
+    z-order 밴드로 옮겨 열거에서 빠뜨린다. FindWindowEx 는 그때도 찾으므로 이것을 쓴다.
+    """
+    bars = {}
+    for cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        h = 0
+        for _ in range(32):
+            try:
+                h = win32gui.FindWindowEx(0, h, cls, None)
+            except Exception:
+                h = 0
+            if not h:
+                break
+            dev = monitor_of(h)
+            primary = cls == "Shell_TrayWnd"
+            if dev and (dev not in bars or primary):   # 같은 모니터면 주 작업표시줄 우선
+                bars[dev] = (h, primary)
     return bars
 
 
@@ -788,13 +795,18 @@ class Widget:
         elif self.embedded and not win32gui.IsWindow(self.tray):
             reason = "작업표시줄 소멸"
         else:
-            bars = find_taskbars()
+            # 주의: '목록에 안 보임'만으로는 다시 붙이지 않는다. 빠른 설정 패널 등이 열려 있는
+            # 동안 작업표시줄이 잠시 열거되지 않아, 그때마다 위젯이 사라졌다 나타나는 문제가 있었다.
+            # 붙어 있는 작업표시줄 창이 실제로 살아 있으면 그대로 둔다.
+            if self.embedded:
+                cur = monitor_of(self.tray)    # DISPLAYn 재번호 대응: 장치명만 갱신
+                if cur:
+                    self.monitor_dev = cur
             want = self.config.get("monitor")
-            if want and want != self.monitor_dev and want in bars:
-                reason = "선택한 모니터의 작업표시줄 나타남"
-            elif self.embedded and self.monitor_dev not in bars:
-                reason = "모니터 구성 변경"
-            elif not self.embedded and bars \
+            if want and want != self.monitor_dev:
+                if want in find_taskbars():
+                    reason = "선택한 모니터의 작업표시줄 나타남"
+            elif not self.embedded and find_taskbars() \
                     and time.monotonic() - self._last_rebuild >= 10:
                 reason = "작업표시줄 나타남(오버레이 → 임베딩)"
         if reason:
