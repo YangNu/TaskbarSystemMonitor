@@ -416,16 +416,34 @@ _user32.GetDpiForWindow.restype = ctypes.c_uint
 
 
 def list_monitors():
-    """[(device, (l, t, r, b), is_primary)] — 왼쪽→오른쪽(위→아래) 순."""
+    """[(device, (l, t, r, b), is_primary, monitor_id)] — 왼쪽→오른쪽(위→아래) 순."""
     out = []
     try:
         for hmon, _, _ in win32api.EnumDisplayMonitors():
             info = win32api.GetMonitorInfo(hmon)
-            out.append((info["Device"], tuple(info["Monitor"]), bool(info["Flags"] & 1)))
+            dev = info["Device"]
+            out.append((dev, tuple(info["Monitor"]), bool(info["Flags"] & 1), monitor_id(dev)))
     except Exception:
         log.exception("모니터 열거 실패")
     out.sort(key=lambda m: (m[1][0], m[1][1]))
     return out
+
+
+def monitor_id(dev) -> str:
+    """모니터의 하드웨어 인터페이스 ID(\\\\?\\DISPLAY#GSM5CBE#...#{guid}).
+
+    '\\\\.\\DISPLAYn' 번호는 재연결/도킹 때마다 바뀌므로 저장용으로는 이 값을 쓴다.
+    """
+    try:
+        return str(win32api.EnumDisplayDevices(dev, 0, 1).DeviceID)   # EDD_GET_DEVICE_INTERFACE_NAME
+    except Exception:
+        return ""
+
+
+def _model_of(mid) -> str:
+    """ID 의 모델 코드 부분(예: GSM5CBE) — 포트/도크가 바뀌어도 유지된다."""
+    parts = mid.split("#")
+    return parts[1] if len(parts) > 2 else ""
 
 
 def monitor_of(hwnd):
@@ -688,18 +706,38 @@ class Widget:
             else:
                 self._auto_retries = 0
 
+    def _target_monitor(self):
+        """설정에 저장된 모니터를 현재 장치명(\\\\.\\DISPLAYn)으로 찾는다. 없으면 None.
+
+        하드웨어 ID 일치 → 같은 모델 코드(유일할 때) → 예전 방식의 장치명 순으로 찾는다.
+        """
+        want_id = self.config.get("monitor_id")
+        mons = list_monitors()
+        if want_id:
+            for dev, _, _, mid in mons:
+                if mid and mid == want_id:
+                    return dev
+            model = _model_of(want_id)
+            same = [dev for dev, _, _, mid in mons if model and _model_of(mid) == model]
+            if len(same) == 1:
+                return same[0]
+            return None
+        want = self.config.get("monitor")      # 하드웨어 ID 저장 이전 설정(호환)
+        return want if any(dev == want for dev, _, _, _ in mons) else None
+
     def _pick_taskbar(self):
         """설정된 모니터의 작업표시줄을 고른다. 없으면 주 작업표시줄.
 
         반환: (taskbar hwnd 또는 0, is_primary_taskbar, monitor device)
         """
         bars = find_taskbars()
-        want = self.config.get("monitor")
+        want = self._target_monitor()
         if want and want in bars:
             h, primary = bars[want]
             return h, primary, want
-        if want:
-            log.info("선택한 모니터(%s)의 작업표시줄 없음 → 주 작업표시줄에 표시", want)
+        if want or self.config.get("monitor_id") or self.config.get("monitor"):
+            log.info("선택한 모니터(%s)의 작업표시줄 없음 → 주 작업표시줄에 표시",
+                     want or self.config.get("monitor"))
         for dev, (h, primary) in bars.items():
             if primary:
                 return h, True, dev
@@ -802,7 +840,7 @@ class Widget:
                 cur = monitor_of(self.tray)    # DISPLAYn 재번호 대응: 장치명만 갱신
                 if cur:
                     self.monitor_dev = cur
-            want = self.config.get("monitor")
+            want = self._target_monitor()
             if want and want != self.monitor_dev:
                 if want in find_taskbars():
                     reason = "선택한 모니터의 작업표시줄 나타남"
@@ -931,7 +969,7 @@ class Widget:
         sub = win32gui.CreatePopupMenu()
         bars = find_taskbars()
         ids, checked = [], None
-        for i, (dev, r, primary) in enumerate(list_monitors(), 1):
+        for i, (dev, r, primary, _) in enumerate(list_monitors(), 1):
             cmd_id = MON_CMD_BASE + i
             label = "모니터 %d  —  %d×%d" % (i, r[2] - r[0], r[3] - r[1])
             if primary:
@@ -953,8 +991,9 @@ class Widget:
     def _select_monitor(self, dev):
         """고른 모니터의 작업표시줄로 위젯을 옮기고 config 에 저장."""
         self.config["monitor"] = dev
+        self.config["monitor_id"] = monitor_id(dev)   # DISPLAYn 재번호에도 같은 모니터를 찾도록
         save_config(self.config)
-        log.info("표시 모니터 선택: %s", dev)
+        log.info("표시 모니터 선택: %s (%s)", dev, self.config["monitor_id"])
         if dev != self.monitor_dev:
             self._rebuild_view()
 
@@ -1094,9 +1133,9 @@ class Widget:
             else:
                 # 오버레이 폴백: 선택한(없으면 주) 모니터 우하단, 항상 위
                 mons = list_monitors()
-                want = self.config.get("monitor")
-                m = next((r for d, r, _ in mons if d == want), None) \
-                    or next((r for _, r, p in mons if p), None)
+                want = self._target_monitor()
+                m = next((r for d, r, _, _ in mons if d == want), None) \
+                    or next((r for _, r, p, _ in mons if p), None)
                 if m is None:
                     m = (0, 0, win32api.GetSystemMetrics(win32con.SM_CXSCREEN),
                          win32api.GetSystemMetrics(win32con.SM_CYSCREEN))
